@@ -103,6 +103,21 @@ class TestWtuNewsAndFilter(unittest.TestCase):
         for title in normal_titles:
             self.assertIsNone(match_political_keyword(title), f"Unexpected political match for: {title}")
 
+        # Routine attendance mention inside body/summary must NOT cause a false positive
+        self.assertIsNone(
+            match_political_keyword(
+                "冬至阳生 春归有期 ——国际教育学院举办“二十四节气·冬至”文化体验活动",
+                "国际教育学院举办冬至文化体验活动。学院直属党支部书记、教师代表与国际学生一起包饺子。",
+            )
+        )
+        # Unambiguous political topic inside summary IS still caught
+        self.assertIsNotNone(
+            match_political_keyword(
+                "学校召开专题工作会议",
+                "会议围绕全面从严治党和中央八项规定精神落实进行了部署。",
+            )
+        )
+
 
 class TestSources(unittest.TestCase):
     def test_parse_rss2(self):

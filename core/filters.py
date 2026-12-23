@@ -95,6 +95,27 @@ DEFAULT_POLITICAL_KEYWORDS: tuple[str, ...] = (
     "集体廉政谈话",
 )
 
+# Only match these unambiguous topic phrases inside the article body/summary,
+# avoiding false positives from routine attendance lists such as
+# "学院直属党支部书记XX出席活动" in cultural or academic news.
+SUMMARY_POLITICAL_KEYWORDS: tuple[str, ...] = (
+    "全面从严治党",
+    "中央八项规定",
+    "理论学习中心组",
+    "党的二十大",
+    "党的二十届",
+    "主题党日",
+    "民主生活会",
+    "组织生活会",
+    "三会一课",
+    "集体廉政谈话",
+    "政治巡察",
+    "政治监督",
+    "学习贯彻习近平",
+    "思想政治教育工作会议",
+    "意识形态工作责任制",
+)
+
 # Normalize invisible/fullwidth punctuation before keyword matching
 _SPACE_RE = re.compile(r"\s+")
 
@@ -110,24 +131,24 @@ def match_political_keyword(
     summary: str = "",
     keywords: Iterable[str] | None = None,
 ) -> str | None:
-    """Return the first matching political keyword found in title or summary, else None."""
+    """Return the first matching political keyword found in title (or unambiguous topic phrase in summary)."""
     kw_list = list(keywords) if keywords is not None else list(DEFAULT_POLITICAL_KEYWORDS)
     norm_title = _norm(title)
-    norm_summary = _norm(summary[:200]) if summary else ""
 
     for raw_kw in kw_list:
         kw = str(raw_kw).strip()
         if not kw:
             continue
         nkw = _norm(kw)
-        if not nkw:
-            continue
-        if nkw in norm_title:
+        if nkw and nkw in norm_title:
             return kw
-        if norm_summary and nkw in norm_summary:
-            # Avoid noisy summary-only matches for short 2-char words unless in title
-            if len(nkw) >= 3:
+
+    if summary:
+        norm_summary = _norm(summary[:240])
+        for kw in SUMMARY_POLITICAL_KEYWORDS:
+            if _norm(kw) in norm_summary:
                 return kw
+
     return None
 
 

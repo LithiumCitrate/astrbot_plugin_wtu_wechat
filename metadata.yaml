@@ -1,19 +1,20 @@
 name: astrbot_plugin_wtu_wechat
-display_name: 武汉纺织大学公众号推文转发
+display_name: 武汉纺织大学新闻转发
 author: LithiumCitrate
-version: "1.0.0"
-desc: 多平台微信公众号“武汉纺织大学”推文自动转发插件：支持白名单会话主动推送、标准 RSS/Atom/JSON Feed（兼容 WeWe-RSS / we-mp-rss / RSSHub）、微信公众平台后台 API 以及武纺大官网精选免登录源。
-short_desc: 将武汉纺织大学公众号推文自动转发至白名单多平台聊天
+version: "1.1.0"
+desc: 多平台武汉纺织大学新闻文化网（news.wtu.edu.cn）自动转发插件：默认自动过滤政治/党建类新闻，仅转发校园/学术/综合/媒体等非政治新闻至白名单会话；支持每 6 小时自定义轮询，并可选扩展 RSS/Atom/JSON Feed 与微信公众号源。
+short_desc: 转发武纺大新闻文化网非政治类新闻至白名单多平台聊天
 repo: https://github.com/LithiumCitrate/astrbot_plugin_wtu_wechat
 category: utility
 astrbot_version: ">=4.16.0"
 tags:
-  - 微信公众号
   - 武汉纺织大学
-  - 推文转发
-  - RSS
+  - 校园新闻
+  - 新闻转发
+  - 政治过滤
   - 多平台
   - 白名单
+  - RSS
 support_platforms:
   - aiocqhttp
   - qq_official

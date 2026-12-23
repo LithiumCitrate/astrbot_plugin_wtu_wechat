@@ -5,26 +5,34 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.filters import match_political_keyword
 from core.formatter import format_latest_list, format_markdown, format_plain_text, render_article_card_png
 from core.models import Article, build_article_key, canonicalize_url
-from core.scheduler import is_in_quiet_hours
 from core.sources import (
     parse_feed_document,
     parse_mp_appmsg_response,
     parse_wtu_homepage_wechat,
+    parse_wtu_news_detail,
+    parse_wtu_news_list,
     parse_wtu_news_wechat,
 )
 from core.store import PluginStore
 
 
 class TestModels(unittest.TestCase):
+    def test_canonicalize_and_key_wtu_news(self):
+        u1 = "http://news.wtu.edu.cn/info/1002/152297.htm#top"
+        u2 = "https://news.wtu.edu.cn/info/1002/152297.htm"
+        self.assertEqual(canonicalize_url(u1), u2)
+        self.assertEqual(build_article_key(u1), "wtunews:1002:152297")
+        self.assertEqual(build_article_key(u1), build_article_key(u2))
+
     def test_canonicalize_and_key_wechat_short(self):
         u1 = "http://mp.weixin.qq.com/s/-ali62zYVj3QDL-extbHXw?from=singlemessage#rd"
         u2 = "https://mp.weixin.qq.com/s/-ali62zYVj3QDL-extbHXw"
@@ -37,6 +45,63 @@ class TestModels(unittest.TestCase):
         u2 = "https://mp.weixin.qq.com/s?__biz=MjM5NjQ0MTg5Mw==&mid=2650901067&idx=1&sn=abc"
         self.assertEqual(canonicalize_url(u1), u2)
         self.assertEqual(build_article_key(u1), "wx:MjM5NjQ0MTg5Mw==:2650901067:1")
+
+
+class TestWtuNewsAndFilter(unittest.TestCase):
+    def test_parse_wtu_news_list(self):
+        html = """
+        <ul>
+          <li><span>2026-12-23</span><a href="info/1002/152297.htm">我校全国重点实验室团队荣膺“全国杰出专业技术团队”</a></li>
+          <li><span>2026-12-22</span><a href="info/1002/152197.htm">学校举办2026年“双带头人”教师党支部书记培训班</a></li>
+          <li><a href="info/1052/29237.htm">官方微信</a></li>
+        </ul>
+        """
+        items = parse_wtu_news_list(html, category_page="xxxw.htm")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0].key, "wtunews:1002:152297")
+        self.assertEqual(items[0].source_name, "学校新闻")
+        self.assertIsNotNone(items[0].published_at)
+
+    def test_parse_wtu_news_detail(self):
+        html = """
+        <html><body>
+          <h1>我校全国重点实验室团队荣膺“全国杰出专业技术团队”</h1>
+          <div class="meta">发布时间：2026-12-23</div>
+          <div class="v_news_content">
+            <p>12月23日，全国杰出专业技术人才和团队表彰大会在北京召开。武汉纺织大学团队被授予荣誉称号。</p>
+            <img src="/__local/0/BE/50/sample.jpg" />
+          </div>
+        </body></html>
+        """
+        detail = parse_wtu_news_detail(html, "https://news.wtu.edu.cn/info/1002/152297.htm")
+        self.assertEqual(detail["title"], "我校全国重点实验室团队荣膺“全国杰出专业技术团队”")
+        self.assertIn("表彰大会在北京召开", detail["summary"])
+        self.assertEqual(detail["cover_url"], "https://news.wtu.edu.cn/__local/0/BE/50/sample.jpg")
+        self.assertIsNotNone(detail["published_at"])
+
+    def test_political_keyword_filter(self):
+        political_titles = [
+            "学校举办2026年“双带头人”教师党支部书记培训班",
+            "学校廉洁教育艺术作品展在阳光校区开展",
+            "学校举行第8期“团结•奋进”大讲堂暨党的二十届五中全会精神宣讲",
+            "学校组织新提拔中层干部开展警示教育暨集体廉政谈话",
+            "我校知联会多项工作获省知联会通报表扬",
+            "【书记面对面】跨越时空的科学对话",
+        ]
+        for title in political_titles:
+            self.assertIsNotNone(match_political_keyword(title), f"Expected political match for: {title}")
+
+        normal_titles = [
+            "我校全国重点实验室团队荣膺“全国杰出专业技术团队”",
+            "我校顺利完成2027年全国硕士研究生招生考试初试组考工作",
+            "新增3个！我校通过工程教育认证专业创年度新高",
+            "一个人走得快，一群人走得远：武纺大8间寝室全员考（保）研，书写朋辈成长故事",
+            "冬至阳生 春归有期 ——国际教育学院举办“二十四节气·冬至”文化体验活动",
+            "【学术聚焦】2026年第57期：计算机与人工智能学院胡新荣教授团队发表新成果",
+            "学校国际学术期刊Advanced Textiles《先进纺织（英文）》正式上线",
+        ]
+        for title in normal_titles:
+            self.assertIsNone(match_political_keyword(title), f"Unexpected political match for: {title}")
 
 
 class TestSources(unittest.TestCase):
@@ -108,9 +173,6 @@ class TestSources(unittest.TestCase):
             <span style="background-image: url(/__local/cover1.jpg);"></span>
             <div class="rongtitle ico2"><h3>纺大，初雪！</h3><p>微信公众号</p></div>
           </a>
-          <a href="https://www.douyin.com/video/123" target="_blank">
-            <h3>抖音视频</h3><p>抖音</p>
-          </a>
         </div>
         <div class="rong1">
           <a href="https://mp.weixin.qq.com/s/-ali62zYVj3QDL-extbHXw" target="_blank">
@@ -154,61 +216,6 @@ class TestSources(unittest.TestCase):
         self.assertEqual(items[0].summary, "欢迎校友回家")
 
 
-class TestQuietHours(unittest.TestCase):
-    def test_overnight_quiet_hours(self):
-        # 23:29 CST (15:29 UTC) -> active
-        self.assertFalse(
-            is_in_quiet_hours(
-                enabled=True,
-                start_hhmm="23:30",
-                end_hhmm="07:00",
-                tz_offset_hours=8.0,
-                now_utc=datetime(2026, 12, 23, 15, 29, tzinfo=timezone.utc),
-            )
-        )
-        # 23:30 CST (15:30 UTC) -> quiet
-        self.assertTrue(
-            is_in_quiet_hours(
-                enabled=True,
-                start_hhmm="23:30",
-                end_hhmm="07:00",
-                tz_offset_hours=8.0,
-                now_utc=datetime(2026, 12, 23, 15, 30, tzinfo=timezone.utc),
-            )
-        )
-        # 06:59 CST (22:59 UTC prev day) -> quiet
-        self.assertTrue(
-            is_in_quiet_hours(
-                enabled=True,
-                start_hhmm="23:30",
-                end_hhmm="07:00",
-                tz_offset_hours=8.0,
-                now_utc=datetime(2026, 12, 23, 22, 59, tzinfo=timezone.utc),
-            )
-        )
-        # 07:00 CST (23:00 UTC) -> active
-        self.assertFalse(
-            is_in_quiet_hours(
-                enabled=True,
-                start_hhmm="23:30",
-                end_hhmm="07:00",
-                tz_offset_hours=8.0,
-                now_utc=datetime(2026, 12, 23, 23, 0, tzinfo=timezone.utc),
-            )
-        )
-
-    def test_disabled_quiet_hours(self):
-        self.assertFalse(
-            is_in_quiet_hours(
-                enabled=False,
-                start_hhmm="23:30",
-                end_hhmm="07:00",
-                tz_offset_hours=8.0,
-                now_utc=datetime(2026, 12, 23, 16, 0, tzinfo=timezone.utc),
-            )
-        )
-
-
 class TestStoreAndFormatter(unittest.TestCase):
     def test_store_whitelist_and_dedup(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,55 +229,56 @@ class TestStoreAndFormatter(unittest.TestCase):
                 self.assertTrue(store.remove_target("qq_official:GroupMessage:g1"))
 
                 art = Article(
-                    key="wx:s:abc",
-                    title="测试推文",
-                    url="https://mp.weixin.qq.com/s/abc",
-                    source_id="wtu_site",
-                    source_name="官网",
-                    account_name="武汉纺织大学",
+                    key="wtunews:1002:152297",
+                    title="测试新闻",
+                    url="https://news.wtu.edu.cn/info/1002/152297.htm",
+                    source_id="wtu_news",
+                    source_name="学校新闻",
+                    account_name="武汉纺织大学新闻文化网",
                     summary="摘要内容",
                     published_at=1797561600,
                 )
-                self.assertFalse(store.is_seen("wtu_site", art.key))
-                store.record_articles("wtu_site", [art], pushed=True)
-                self.assertTrue(store.is_seen("wtu_site", art.key))
-                self.assertEqual(store.count_seen("wtu_site"), 1)
+                self.assertFalse(store.is_seen("wtu_news", art.key))
+                store.record_articles("wtu_news", [art], pushed=True)
+                self.assertTrue(store.is_seen("wtu_news", art.key))
+                self.assertEqual(store.count_seen("wtu_news"), 1)
             finally:
                 store.close()
 
     def test_formatters_and_schema_defaults(self):
         art = Article(
-            key="wx:s:xyz",
-            title="纺大[初雪]来啦*重要*",
-            url="https://mp.weixin.qq.com/s/xyz",
-            source_id="wtu_site",
-            source_name="武纺大官网精选公众号源",
-            account_name="武汉纺织大学",
-            summary="今天武汉下雪了_校园很美",
+            key="wtunews:1002:152297",
+            title="纺大[重点实验室]获奖*重要*",
+            url="https://news.wtu.edu.cn/info/1002/152297.htm",
+            source_id="wtu_news",
+            source_name="学校新闻",
+            account_name="武汉纺织大学新闻文化网",
+            summary="科研团队获国家级荣誉_详情见全文",
             published_at=1797561600,
         )
         plain = format_plain_text(art, include_link=True, tz_offset_hours=8.0)
-        self.assertIn("【武汉纺织大学】新推文", plain)
+        self.assertIn("【武汉纺织大学新闻文化网 · 学校新闻】", plain)
         self.assertIn("原文链接：", plain)
 
         md = format_markdown(art, qq_safe=True, include_link=True, tz_offset_hours=8.0)
-        self.assertIn("［初雪］", md)
+        self.assertIn("［重点实验室］", md)
         self.assertIn("\\_", md)
 
         lst = format_latest_list([art])
-        self.assertIn("1. 纺大[初雪]来啦*重要*", lst)
+        self.assertIn("1. 纺大[重点实验室]获奖*重要*", lst)
 
-        # Card PNG renders on machines with CJK fonts (Windows/Linux Noto/WenQuanYi)
         png = render_article_card_png(art)
         if png is not None:
             self.assertTrue(png.startswith(b"\x89PNG"))
 
-        # Verify schema defaults match user requirement (6h polling, 23:30 lights out)
-        schema_path = ROOT / "_conf_schema.json"
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        self.assertTrue(schema["enable_wtu_news_source"]["default"])
+        self.assertTrue(schema["filter_political_enabled"]["default"])
+        self.assertFalse(schema["enable_wtu_site_source"]["default"])
         self.assertEqual(schema["poll_interval_minutes"]["default"], 360)
-        self.assertTrue(schema["quiet_hours_enabled"]["default"])
-        self.assertEqual(schema["quiet_start"]["default"], "23:30")
+        self.assertNotIn("quiet_hours_enabled", schema)
+        self.assertNotIn("quiet_start", schema)
+        self.assertNotIn("quiet_end", schema)
 
 
 if __name__ == "__main__":

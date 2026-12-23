@@ -1,14 +1,14 @@
 {
   "account_name": {
-    "description": "目标微信公众号名称",
+    "description": "推送标题来源名称",
     "type": "string",
-    "hint": "默认转发“武汉纺织大学”公众号推文。若使用 mp_api 模式且未填写 fakeid，会按该名称自动搜索。",
-    "default": "武汉纺织大学"
+    "hint": "显示在转发消息标题上的来源名称，默认“武汉纺织大学新闻文化网”。",
+    "default": "武汉纺织大学新闻文化网"
   },
   "enabled": {
     "description": "是否启用自动轮询转发",
     "type": "bool",
-    "hint": "关闭后仍可通过指令手动查看最新推文。",
+    "hint": "关闭后仍可通过指令手动查看最新新闻。",
     "default": true
   },
   "poll_interval_minutes": {
@@ -17,24 +17,6 @@
     "hint": "默认 360 分钟（6 小时）一次，可在设置中自定义。最小 5 分钟。",
     "default": 360
   },
-  "quiet_hours_enabled": {
-    "description": "开启熄灯停工时段（免打扰）",
-    "type": "bool",
-    "hint": "开启后，在熄灯时段内自动轮询将暂停抓取与推送，手动指令（/wtu check、/wtu latest）不受影响。",
-    "default": true
-  },
-  "quiet_start": {
-    "description": "熄灯停工开始时间（HH:MM）",
-    "type": "string",
-    "hint": "按 timezone_offset_hours 时区计算，默认 23:30 开始停工。",
-    "default": "23:30"
-  },
-  "quiet_end": {
-    "description": "熄灯停工结束时间（HH:MM）",
-    "type": "string",
-    "hint": "按 timezone_offset_hours 时区计算，默认次日 07:00 恢复工作。",
-    "default": "07:00"
-  },
   "initial_delay_seconds": {
     "description": "启动后首次检查延迟（秒）",
     "type": "int",
@@ -42,9 +24,9 @@
     "default": 45
   },
   "skip_initial_push": {
-    "description": "首次运行仅建立基线不推送历史推文",
+    "description": "首次运行仅建立基线不推送历史新闻",
     "type": "bool",
-    "hint": "强烈建议开启，避免首次启动或新增订阅源时把历史推文一次性刷屏推送到群聊。",
+    "hint": "强烈建议开启，避免首次启动或新增订阅源时把历史新闻一次性刷屏推送到群聊。",
     "default": true
   },
   "whitelist_sessions": {
@@ -52,6 +34,53 @@
     "type": "list",
     "hint": "支持多平台混合填写。推荐直接在目标群聊/私聊发送 /wtu add 自动加入；也可在此手动填入 unified_msg_origin。",
     "default": []
+  },
+  "enable_wtu_news_source": {
+    "description": "启用武纺大新闻文化网（news.wtu.edu.cn，默认主源）",
+    "type": "bool",
+    "hint": "免登录直接抓取武汉纺织大学新闻文化网每日更新。",
+    "default": true
+  },
+  "wtu_news_categories": {
+    "description": "抓取的新闻文化网栏目列表",
+    "type": "list",
+    "hint": "默认抓取：学校新闻(xxxw.htm)、综合新闻(zhxw1.htm)、学术动态(xsdt.htm)、媒体报道(mtbd.htm)；不包含思想观点(sxgd.htm)等政治栏目。",
+    "default": [
+      "xxxw.htm",
+      "zhxw1.htm",
+      "xsdt.htm",
+      "mtbd.htm"
+    ]
+  },
+  "wtu_news_fetch_detail": {
+    "description": "抓取新闻详情页（完整标题、正文摘要与封面图）",
+    "type": "bool",
+    "hint": "仅对新新闻或 /wtu latest 返回的条目按需抓取详情页，开销极低。",
+    "default": true
+  },
+  "filter_political_enabled": {
+    "description": "自动过滤政治类新闻",
+    "type": "bool",
+    "hint": "开启后自动跳过党建、党课、思政、意识形态、廉政、巡察、全会精神宣讲等政治类新闻。",
+    "default": true
+  },
+  "political_exclude_keywords": {
+    "description": "自定义政治类过滤关键词列表（留空使用内置规则）",
+    "type": "list",
+    "hint": "留空时使用插件内置的高精度校园政治类词表；填写后将在内置词表基础上追加。",
+    "default": []
+  },
+  "use_llm_political_filter": {
+    "description": "启用大模型二次判断政治类新闻（可选）",
+    "type": "bool",
+    "hint": "对未被关键词命中的新新闻调用 AstrBot 大模型做语义二次筛选（会消耗少量 Token）。",
+    "default": false
+  },
+  "llm_filter_provider_id": {
+    "description": "用于新闻分类的大模型 Provider ID（可选）",
+    "type": "string",
+    "hint": "留空则使用 AstrBot 默认对话模型。",
+    "default": ""
   },
   "render_mode": {
     "description": "消息发送模式",
@@ -66,39 +95,39 @@
     "default": "auto"
   },
   "send_cover_image": {
-    "description": "是否附带推文封面图",
+    "description": "是否附带新闻封面图",
     "type": "bool",
-    "hint": "在 text / markdown / auto 模式下，若数据源包含封面图且平台支持，会尝试发送封面图（失败自动降级）。",
+    "hint": "在 text / markdown / auto 模式下，若新闻包含封面图且平台支持，会尝试发送封面图（失败自动降级）。",
     "default": true
   },
   "include_link": {
     "description": "是否在消息中包含原文链接",
     "type": "bool",
-    "hint": "QQ 官方机器人若未报备 mp.weixin.qq.com 域名，可按需关闭链接改用 image 卡片或纯文本提示。",
+    "hint": "QQ 官方机器人若未报备外链域名，可按需关闭链接改用 image 卡片或纯文本。",
     "default": true
   },
   "max_push_per_round": {
     "description": "单轮最大推送条数",
     "type": "int",
-    "hint": "防止源站批量更新时刷屏，超出部分将在后续轮询中按时间顺序补推或按需调整。",
+    "hint": "防止批量更新时刷屏。",
     "default": 5
   },
   "enable_wtu_site_source": {
-    "description": "启用武纺大官网精选公众号源（免登录）",
+    "description": "额外启用武纺大官网精选公众号源（可选）",
     "type": "bool",
-    "hint": "开箱即用：无需扫码或 Cookie，自动监控武汉纺织大学官网（www.wtu.edu.cn）首页展示的官方微信公众号推文。",
-    "default": true
+    "hint": "默认关闭；如需同步关注 www.wtu.edu.cn 首页精选微信推文可开启。",
+    "default": false
   },
   "wtu_site_include_news": {
     "description": "官网源同时包含新闻网中的微信推文链接",
     "type": "bool",
-    "hint": "开启后会额外扫描 news.wtu.edu.cn 首页中的 mp.weixin.qq.com 链接。",
+    "hint": "仅在开启 enable_wtu_site_source 时生效。",
     "default": false
   },
   "rss_urls": {
-    "description": "RSS / Atom / JSON Feed 订阅地址列表（推荐用于全量推文）",
+    "description": "RSS / Atom / JSON Feed 订阅地址列表（可选）",
     "type": "list",
-    "hint": "复用成熟开源轮子：可填入 WeWe-RSS、we-mp-rss、RSSHub、WeChat2RSS 等生成的公众号订阅链接，获取 100% 全量推文。",
+    "hint": "可填入 WeWe-RSS、we-mp-rss、RSSHub 等生成的额外订阅源。",
     "default": []
   },
   "rss_bearer_token": {
@@ -108,15 +137,15 @@
     "default": ""
   },
   "mp_api_enabled": {
-    "description": "启用微信公众平台后台官方接口（高级）",
+    "description": "启用微信公众平台后台官方接口（可选）",
     "type": "bool",
-    "hint": "直接调用 mp.weixin.qq.com/cgi-bin/appmsg 获取公众号全量推文，无需额外运行 Docker 服务，需自备 Cookie 和 Token。",
+    "hint": "直接调用 mp.weixin.qq.com/cgi-bin/appmsg 获取公众号推文，需自备 Cookie 和 Token。",
     "default": false
   },
   "mp_api_cookie": {
     "description": "微信公众平台后台 Cookie",
     "type": "string",
-    "hint": "登录 mp.weixin.qq.com 后从浏览器开发者工具复制完整 Cookie（Cookie 失效时插件会记录告警日志）。",
+    "hint": "登录 mp.weixin.qq.com 后从浏览器开发者工具复制完整 Cookie。",
     "default": ""
   },
   "mp_api_token": {
@@ -146,13 +175,13 @@
   "dedup_retention": {
     "description": "每源保留的去重记录数",
     "type": "int",
-    "hint": "默认保留最近 1000 条已见推文指纹。",
+    "hint": "默认保留最近 1000 条已见新闻指纹。",
     "default": 1000
   },
   "admin_only_manage": {
     "description": "仅 AstrBot 管理员可执行管理指令",
     "type": "bool",
-    "hint": "开启后 add/remove/list/check/test 仅限管理员操作；latest/help 对所有人开放。",
+    "hint": "开启后 add/remove/list/check/test/status 仅限管理员操作；latest/help 对所有人开放。",
     "default": true
   },
   "timezone_offset_hours": {
@@ -164,7 +193,7 @@
   "allow_private_rss_hosts": {
     "description": "允许访问内网/本机 RSS 地址",
     "type": "bool",
-    "hint": "当你把 WeWe-RSS 或 we-mp-rss 部署在同一台服务器（如 http://127.0.0.1:4000 或 Docker 内网地址）时请保持开启。",
+    "hint": "当你把 WeWe-RSS 或 we-mp-rss 部署在同一台服务器时请保持开启。",
     "default": true
   }
 }

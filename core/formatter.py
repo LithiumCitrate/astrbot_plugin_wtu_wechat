@@ -59,7 +59,8 @@ def format_plain_text(
     include_link: bool = True,
     tz_offset_hours: float = 8.0,
 ) -> str:
-    lines: list[str] = [f"【{article.account_name}】新推文"]
+    tag = f" · {article.source_name}" if article.source_name else ""
+    lines: list[str] = [f"【{article.account_name}{tag}】"]
     lines.append(sanitize_single_line(article.title))
 
     time_str = article.display_time(tz_offset_hours)
@@ -86,9 +87,10 @@ def format_markdown(
 ) -> str:
     title = escape_qq_md_title(article.title) if qq_safe else sanitize_single_line(article.title)
     account = sanitize_single_line(article.account_name)
+    cat = f" · {sanitize_single_line(article.source_name)}" if article.source_name else ""
     time_str = article.display_time(tz_offset_hours)
 
-    lines: list[str] = [f"## {account} · 新推文"]
+    lines: list[str] = [f"## {account}{cat}"]
     if include_link and article.url:
         lines.append(f"### [{title}](<{article.url}>)")
     else:
@@ -255,7 +257,8 @@ def render_article_card_png(
     )
 
     y = 66
-    badge_text = f"  {sanitize_single_line(article.account_name)} · 公众号推文  "
+    badge_suffix = f" · {sanitize_single_line(article.source_name)}" if article.source_name else ""
+    badge_text = f"  {sanitize_single_line(article.account_name)}{badge_suffix}  "
     bbox = draw.textbbox((0, 0), badge_text, font=font_badge)
     bw = bbox[2] - bbox[0]
     draw.rounded_rectangle((pad, y, pad + bw + 8, y + 36), radius=8, fill=(232, 241, 250))

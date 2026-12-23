@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
 
 _WECHAT_SHORT_RE = re.compile(r"^/s/([A-Za-z0-9_-]+)")
+_WTU_NEWS_INFO_RE = re.compile(r"^/info/(\d+)/(\d+)\.htm$", re.I)
 
 
 def canonicalize_url(raw_url: str, base_url: str = "") -> str:
@@ -22,6 +23,11 @@ def canonicalize_url(raw_url: str, base_url: str = "") -> str:
         return ""
 
     host = parsed.netloc.lower()
+    if host == "news.wtu.edu.cn":
+        m_news = _WTU_NEWS_INFO_RE.match(parsed.path)
+        if m_news:
+            return f"https://news.wtu.edu.cn/info/{m_news.group(1)}/{m_news.group(2)}.htm"
+
     if host == "mp.weixin.qq.com":
         # Prefer HTTPS for WeChat article links
         scheme = "https"
@@ -48,7 +54,12 @@ def build_article_key(url: str, title: str = "", guid: str = "") -> str:
     norm = canonicalize_url(url)
     if norm:
         parsed = urlparse(norm)
-        if parsed.netloc.lower() == "mp.weixin.qq.com":
+        host = parsed.netloc.lower()
+        if host == "news.wtu.edu.cn":
+            m_news = _WTU_NEWS_INFO_RE.match(parsed.path)
+            if m_news:
+                return f"wtunews:{m_news.group(1)}:{m_news.group(2)}"
+        if host == "mp.weixin.qq.com":
             m = _WECHAT_SHORT_RE.match(parsed.path)
             if m:
                 return f"wx:s:{m.group(1)}"

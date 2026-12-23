@@ -1,0 +1,170 @@
+{
+  "account_name": {
+    "description": "目标微信公众号名称",
+    "type": "string",
+    "hint": "默认转发“武汉纺织大学”公众号推文。若使用 mp_api 模式且未填写 fakeid，会按该名称自动搜索。",
+    "default": "武汉纺织大学"
+  },
+  "enabled": {
+    "description": "是否启用自动轮询转发",
+    "type": "bool",
+    "hint": "关闭后仍可通过指令手动查看最新推文。",
+    "default": true
+  },
+  "poll_interval_minutes": {
+    "description": "轮询间隔（分钟）",
+    "type": "int",
+    "hint": "默认 360 分钟（6 小时）一次，可在设置中自定义。最小 5 分钟。",
+    "default": 360
+  },
+  "quiet_hours_enabled": {
+    "description": "开启熄灯停工时段（免打扰）",
+    "type": "bool",
+    "hint": "开启后，在熄灯时段内自动轮询将暂停抓取与推送，手动指令（/wtu check、/wtu latest）不受影响。",
+    "default": true
+  },
+  "quiet_start": {
+    "description": "熄灯停工开始时间（HH:MM）",
+    "type": "string",
+    "hint": "按 timezone_offset_hours 时区计算，默认 23:30 开始停工。",
+    "default": "23:30"
+  },
+  "quiet_end": {
+    "description": "熄灯停工结束时间（HH:MM）",
+    "type": "string",
+    "hint": "按 timezone_offset_hours 时区计算，默认次日 07:00 恢复工作。",
+    "default": "07:00"
+  },
+  "initial_delay_seconds": {
+    "description": "启动后首次检查延迟（秒）",
+    "type": "int",
+    "hint": "等待平台适配器完全就绪后再执行首次轮询。",
+    "default": 45
+  },
+  "skip_initial_push": {
+    "description": "首次运行仅建立基线不推送历史推文",
+    "type": "bool",
+    "hint": "强烈建议开启，避免首次启动或新增订阅源时把历史推文一次性刷屏推送到群聊。",
+    "default": true
+  },
+  "whitelist_sessions": {
+    "description": "白名单聊天列表（unified_msg_origin）",
+    "type": "list",
+    "hint": "支持多平台混合填写。推荐直接在目标群聊/私聊发送 /wtu add 自动加入；也可在此手动填入 unified_msg_origin。",
+    "default": []
+  },
+  "render_mode": {
+    "description": "消息发送模式",
+    "type": "string",
+    "options": [
+      "auto",
+      "text",
+      "markdown",
+      "image"
+    ],
+    "hint": "auto：按平台自动选择（QQ 官方默认安全纯文本，其他平台图文/富文本）；text：纯文本；markdown：Markdown（QQ 官方自动使用安全子集并支持失败降级）；image：Pillow 渲染图文卡片（无 CJK 字体时自动降级纯文本）。",
+    "default": "auto"
+  },
+  "send_cover_image": {
+    "description": "是否附带推文封面图",
+    "type": "bool",
+    "hint": "在 text / markdown / auto 模式下，若数据源包含封面图且平台支持，会尝试发送封面图（失败自动降级）。",
+    "default": true
+  },
+  "include_link": {
+    "description": "是否在消息中包含原文链接",
+    "type": "bool",
+    "hint": "QQ 官方机器人若未报备 mp.weixin.qq.com 域名，可按需关闭链接改用 image 卡片或纯文本提示。",
+    "default": true
+  },
+  "max_push_per_round": {
+    "description": "单轮最大推送条数",
+    "type": "int",
+    "hint": "防止源站批量更新时刷屏，超出部分将在后续轮询中按时间顺序补推或按需调整。",
+    "default": 5
+  },
+  "enable_wtu_site_source": {
+    "description": "启用武纺大官网精选公众号源（免登录）",
+    "type": "bool",
+    "hint": "开箱即用：无需扫码或 Cookie，自动监控武汉纺织大学官网（www.wtu.edu.cn）首页展示的官方微信公众号推文。",
+    "default": true
+  },
+  "wtu_site_include_news": {
+    "description": "官网源同时包含新闻网中的微信推文链接",
+    "type": "bool",
+    "hint": "开启后会额外扫描 news.wtu.edu.cn 首页中的 mp.weixin.qq.com 链接。",
+    "default": false
+  },
+  "rss_urls": {
+    "description": "RSS / Atom / JSON Feed 订阅地址列表（推荐用于全量推文）",
+    "type": "list",
+    "hint": "复用成熟开源轮子：可填入 WeWe-RSS、we-mp-rss、RSSHub、WeChat2RSS 等生成的公众号订阅链接，获取 100% 全量推文。",
+    "default": []
+  },
+  "rss_bearer_token": {
+    "description": "RSS 源 Bearer Token（可选）",
+    "type": "string",
+    "hint": "如果自建 RSS 服务启用了 Authorization: Bearer 鉴权，在此填写。",
+    "default": ""
+  },
+  "mp_api_enabled": {
+    "description": "启用微信公众平台后台官方接口（高级）",
+    "type": "bool",
+    "hint": "直接调用 mp.weixin.qq.com/cgi-bin/appmsg 获取公众号全量推文，无需额外运行 Docker 服务，需自备 Cookie 和 Token。",
+    "default": false
+  },
+  "mp_api_cookie": {
+    "description": "微信公众平台后台 Cookie",
+    "type": "string",
+    "hint": "登录 mp.weixin.qq.com 后从浏览器开发者工具复制完整 Cookie（Cookie 失效时插件会记录告警日志）。",
+    "default": ""
+  },
+  "mp_api_token": {
+    "description": "微信公众平台后台 Token",
+    "type": "string",
+    "hint": "登录 mp.weixin.qq.com 后 URL 中的 token 参数。",
+    "default": ""
+  },
+  "mp_api_fakeid": {
+    "description": "目标公众号 fakeid（可选）",
+    "type": "string",
+    "hint": "留空时将按 account_name 自动调用 searchbiz 查找并缓存。",
+    "default": ""
+  },
+  "http_proxy": {
+    "description": "HTTP 代理地址（可选）",
+    "type": "string",
+    "hint": "例如 http://127.0.0.1:7890，留空直连。",
+    "default": ""
+  },
+  "request_timeout_seconds": {
+    "description": "HTTP 请求超时时间（秒）",
+    "type": "int",
+    "hint": "默认 20 秒。",
+    "default": 20
+  },
+  "dedup_retention": {
+    "description": "每源保留的去重记录数",
+    "type": "int",
+    "hint": "默认保留最近 1000 条已见推文指纹。",
+    "default": 1000
+  },
+  "admin_only_manage": {
+    "description": "仅 AstrBot 管理员可执行管理指令",
+    "type": "bool",
+    "hint": "开启后 add/remove/list/check/test 仅限管理员操作；latest/help 对所有人开放。",
+    "default": true
+  },
+  "timezone_offset_hours": {
+    "description": "时间展示时区偏移（小时）",
+    "type": "float",
+    "hint": "北京时间填 8.0。",
+    "default": 8.0
+  },
+  "allow_private_rss_hosts": {
+    "description": "允许访问内网/本机 RSS 地址",
+    "type": "bool",
+    "hint": "当你把 WeWe-RSS 或 we-mp-rss 部署在同一台服务器（如 http://127.0.0.1:4000 或 Docker 内网地址）时请保持开启。",
+    "default": true
+  }
+}

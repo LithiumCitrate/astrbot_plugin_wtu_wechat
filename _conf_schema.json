@@ -91,7 +91,7 @@
       "markdown",
       "image"
     ],
-    "hint": "auto：按平台自动选择（QQ 官方默认安全纯文本，其他平台图文/富文本）；text：纯文本；markdown：Markdown（QQ 官方自动使用安全子集并支持失败降级）；image：Pillow 渲染图文卡片（无 CJK 字体时自动降级纯文本）。",
+    "hint": "auto：按平台自动选择（QQ 官方默认安全 Markdown 并将封面图分开发送，失败自动降级纯文本）；text：纯文本；markdown：Markdown；image：Pillow 渲染图文卡片（无 CJK 字体时自动降级纯文本）。",
     "default": "auto"
   },
   "send_cover_image": {

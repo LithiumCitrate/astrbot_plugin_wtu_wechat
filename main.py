@@ -18,7 +18,14 @@ from .core.filters import (
 )
 from .core.formatter import format_latest_list
 from .core.models import Article, SourceResult, format_timestamp
-from .core.sender import extract_platform_from_umo, send_article_to_target, send_plain_to_target
+from .core.sender import (
+    can_send_to_target,
+    download_cover_bytes,
+    extract_platform_from_umo,
+    normalize_cover_image,
+    send_article_to_target,
+    send_plain_to_target,
+)
 from .core.sources import (
     DEFAULT_WTU_NEWS_CATEGORIES,
     enrich_wtu_news_article,
@@ -37,7 +44,7 @@ PLUGIN_NAME = "astrbot_plugin_wtu_wechat"
     PLUGIN_NAME,
     "LithiumCitrate",
     "多平台武汉纺织大学新闻文化网非政治类新闻自动转发插件",
-    "1.1.0",
+    "1.2.0",
     "https://github.com/LithiumCitrate/astrbot_plugin_wtu_wechat",
 )
 class WtuWechatForwarderPlugin(Star):
@@ -51,7 +58,10 @@ class WtuWechatForwarderPlugin(Star):
         self.store = PluginStore(os.path.join(data_dir, "state.db"))
 
         self._poll_lock = asyncio.Lock()
+        self._flush_lock = asyncio.Lock()
         self._bg_task: asyncio.Task[None] | None = None
+        self._flush_tasks: dict[str, asyncio.Task[None]] = {}
+        self._pending_umos: set[str] = self.store.pending_umos()
         self._stopping = False
         self._last_poll_at: float = 0.0
 
@@ -76,6 +86,14 @@ class WtuWechatForwarderPlugin(Star):
                 await self._bg_task
             except asyncio.CancelledError:
                 pass
+        for task in list(self._flush_tasks.values()):
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._flush_tasks.clear()
         self.store.close()
         logger.info("[%s] 已停止", PLUGIN_NAME)
 
@@ -258,6 +276,138 @@ class WtuWechatForwarderPlugin(Star):
 
         return results
 
+    async def _flush_pending_deliveries(
+        self,
+        session: aiohttp.ClientSession,
+        *,
+        umo: str | None = None,
+        max_per_target: int = 5,
+    ) -> dict[str, int]:
+        """Deliver queued pending articles per target UMO, with cover reuse and deferral."""
+        stats = {"send_ok": 0, "send_fail": 0, "deferred": 0, "pushed_articles": 0}
+        if self._flush_lock.locked():
+            return stats
+
+        async with self._flush_lock:
+            rows = self.store.list_pending_deliveries(umo=umo, limit=max(50, max_per_target * 20))
+            if not rows:
+                self._pending_umos = self.store.pending_umos()
+                return stats
+
+            render_mode = str(self.config.get("render_mode") or "auto")
+            send_cover = bool(self.config.get("send_cover_image", True))
+            include_link = bool(self.config.get("include_link", True))
+            tz_offset = self._tz_offset()
+            proxy = self._proxy()
+
+            per_target_sent: dict[str, int] = {}
+            cover_cache: dict[str, bytes | None] = {}
+            completed_keys: set[tuple[str, str]] = set()
+            deferred_targets: set[str] = set()
+
+            for row in rows:
+                if self._stopping:
+                    break
+                target = str(row["umo"])
+                sid = str(row["source_id"])
+                akey = str(row["article_key"])
+
+                # Respect per-round cap per target so overflow stays queued for next round
+                if per_target_sent.get(target, 0) >= max_per_target:
+                    continue
+                # If this target already lacks QQ cached msg_id in this pass, skip remaining rows quickly
+                if target in deferred_targets:
+                    continue
+
+                ok_pre, pre_err = can_send_to_target(self.context, target)
+                if not ok_pre:
+                    self.store.mark_delivery_deferred(sid, akey, target, pre_err)
+                    stats["deferred"] += 1
+                    deferred_targets.add(target)
+                    logger.info("[%s] 暂缓推送至 %s（%s）: %s", PLUGIN_NAME, target, row["title"], pre_err)
+                    continue
+
+                art = Article(
+                    key=akey,
+                    title=str(row["title"] or ""),
+                    url=str(row["url"] or ""),
+                    source_id=sid,
+                    source_name="",
+                    account_name=str(row["account_name"] or self._account_name()),
+                    summary=str(row["summary"] or ""),
+                    cover_url=str(row["cover_url"] or ""),
+                    published_at=row["published_at"],
+                )
+
+                prefetched_cover: bytes | None = None
+                if (send_cover or render_mode.lower() == "image") and art.cover_url:
+                    if art.cover_url not in cover_cache:
+                        raw = await download_cover_bytes(session, art.cover_url, proxy=proxy)
+                        cover_cache[art.cover_url] = normalize_cover_image(raw) if raw else None
+                    prefetched_cover = cover_cache[art.cover_url]
+
+                ok, err = await send_article_to_target(
+                    self.context,
+                    target,
+                    art,
+                    http_session=session,
+                    render_mode=render_mode,
+                    send_cover_image=send_cover,
+                    include_link=include_link,
+                    tz_offset_hours=tz_offset,
+                    proxy=proxy,
+                    prefetched_cover=prefetched_cover,
+                )
+                if ok:
+                    self.store.mark_delivery_sent(sid, akey, target)
+                    stats["send_ok"] += 1
+                    per_target_sent[target] = per_target_sent.get(target, 0) + 1
+                    completed_keys.add((sid, akey))
+                else:
+                    new_status = self.store.mark_delivery_retry(sid, akey, target, err)
+                    stats["send_fail"] += 1
+                    logger.warning(
+                        "[%s] 推送至 %s 失败（%s，状态=%s）: %s",
+                        PLUGIN_NAME,
+                        target,
+                        art.title,
+                        new_status,
+                        err,
+                    )
+                await asyncio.sleep(0.3)
+
+            stats["pushed_articles"] = len(completed_keys)
+            self._pending_umos = self.store.pending_umos()
+            return stats
+
+    async def _delayed_flush_target(self, umo: str) -> None:
+        try:
+            await asyncio.sleep(2.0)
+            if self._stopping:
+                return
+            if self.store.count_pending_deliveries(umo) == 0:
+                self._pending_umos.discard(umo)
+                return
+            async with self._create_http_session() as session:
+                stats = await self._flush_pending_deliveries(
+                    session,
+                    umo=umo,
+                    max_per_target=self._max_push_per_round(),
+                )
+            if stats["send_ok"] > 0:
+                logger.info(
+                    "[%s] 已向 %s 自动补发 %d 条待推送新闻",
+                    PLUGIN_NAME,
+                    umo,
+                    stats["send_ok"],
+                )
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("[%s] 自动补发异常 (%s): %s", PLUGIN_NAME, umo, exc)
+        finally:
+            self._flush_tasks.pop(umo, None)
+
     async def _scheduler_loop(self) -> None:
         delay = self._initial_delay_seconds()
         if delay > 0:
@@ -308,6 +458,8 @@ class WtuWechatForwarderPlugin(Star):
                 "pushed_articles": 0,
                 "send_ok": 0,
                 "send_fail": 0,
+                "deferred": 0,
+                "pending_total": 0,
                 "whitelist_count": len(whitelist),
                 "errors": [],
             }
@@ -397,60 +549,55 @@ class WtuWechatForwarderPlugin(Star):
                     pending_to_push.append((sid, art))
 
                 summary["new_found"] = len(pending_to_push)
-                if not pending_to_push:
-                    return summary
 
-                # Sort newest first to apply cap, then push oldest->newest for natural reading order
-                pending_to_push.sort(key=lambda pair: pair[1].published_at or 0, reverse=True)
-                to_send = list(reversed(pending_to_push[:max_push]))
-                overflow = pending_to_push[max_push:]
-
-                if not whitelist:
-                    logger.info(
-                        "[%s] 检测到 %d 条新新闻，但白名单为空；请在目标聊天发送 /wtu add",
-                        PLUGIN_NAME,
-                        len(pending_to_push),
-                    )
-                    return summary
-
-                for sid, art in to_send:
-                    ok_cnt = 0
-                    fail_cnt = 0
-                    for umo in whitelist:
-                        ok, err = await send_article_to_target(
-                            self.context,
-                            umo,
-                            art,
-                            http_session=session,
-                            render_mode=render_mode,
-                            send_cover_image=send_cover,
-                            include_link=include_link,
-                            tz_offset_hours=tz_offset,
-                            proxy=proxy,
+                if pending_to_push:
+                    if not whitelist:
+                        logger.info(
+                            "[%s] 检测到 %d 条新新闻，但白名单为空；请在目标聊天发送 /wtu add",
+                            PLUGIN_NAME,
+                            len(pending_to_push),
                         )
-                        if ok:
-                            ok_cnt += 1
-                            summary["send_ok"] += 1
-                        else:
-                            fail_cnt += 1
-                            summary["send_fail"] += 1
-                            logger.warning(
-                                "[%s] 推送至 %s 失败（%s）: %s",
-                                PLUGIN_NAME,
-                                umo,
-                                art.title,
-                                err,
-                            )
-                        await asyncio.sleep(0.3)
+                        summary["pending_total"] = self.store.count_pending_deliveries()
+                        return summary
 
-                    if ok_cnt > 0 or fail_cnt == 0:
-                        self.store.record_articles(sid, [art], pushed=True, retention=retention)
-                        summary["pushed_articles"] += 1
+                    # Record ALL new non-political articles and enqueue per-target deliveries.
+                    # Items beyond max_push_per_round remain pending and naturally drain next round.
+                    pending_to_push.sort(key=lambda pair: pair[1].published_at or 0)
+                    for sid, art in pending_to_push:
+                        self.store.record_articles(sid, [art], pushed=False, retention=retention)
+                        self.store.enqueue_deliveries(sid, art.key, whitelist)
+                    self._pending_umos = self.store.pending_umos()
 
-                for sid, art in overflow:
-                    self.store.record_articles(sid, [art], pushed=False, retention=retention)
+                # Flush both newly enqueued articles and any previously deferred/pending items
+                if self.store.count_pending_deliveries() > 0:
+                    fstats = await self._flush_pending_deliveries(
+                        session,
+                        max_per_target=max_push,
+                    )
+                    summary["pushed_articles"] = fstats["pushed_articles"]
+                    summary["send_ok"] = fstats["send_ok"]
+                    summary["send_fail"] = fstats["send_fail"]
+                    summary["deferred"] = fstats["deferred"]
 
+                summary["pending_total"] = self.store.count_pending_deliveries()
                 return summary
+
+    # --- Passive listener for QQOfficial auto-redelivery ---
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=-10)
+    async def on_any_message_flush_pending(self, event: AstrMessageEvent):
+        """When a chat with queued pending deliveries sends a message (refreshing msg_id), auto-flush."""
+        if not self._pending_umos:
+            return
+        try:
+            umo = event.unified_msg_origin
+        except Exception:
+            return
+        if umo in self._pending_umos and umo not in self._flush_tasks:
+            self._flush_tasks[umo] = asyncio.create_task(
+                self._delayed_flush_target(umo),
+                name=f"wtu_flush_{umo[-8:]}",
+            )
 
     # --- Commands ---
 
@@ -519,8 +666,9 @@ class WtuWechatForwarderPlugin(Star):
         lines = [
             f"检查完成：数据源 {res['sources_ok']}/{res['sources_total']} 正常",
             f"新建基线：{res['baselined']} 条 | 过滤政治类：{res['filtered_political']} 条",
-            f"待推送新新闻：{res['new_found']} 条 | 已推送：{res['pushed_articles']} 条",
-            f"投递统计：成功 {res['send_ok']} 次 / 失败 {res['send_fail']} 次（白名单 {res['whitelist_count']} 个）",
+            f"待推送新新闻：{res['new_found']} 条 | 本轮推进：{res['pushed_articles']} 篇",
+            f"投递统计：成功 {res['send_ok']} 次 / 失败 {res['send_fail']} 次 / 暂缓 {res.get('deferred', 0)} 次",
+            f"白名单：{res['whitelist_count']} 个 | 待补发队列：{res.get('pending_total', 0)} 条",
         ]
         if res.get("errors"):
             lines.append("异常信息：" + "；".join(res["errors"][:3]))
@@ -583,7 +731,7 @@ class WtuWechatForwarderPlugin(Star):
             f"监控栏目：{', '.join(self._news_categories())}",
             f"政治过滤：{'开启' if self.config.get('filter_political_enabled', True) else '关闭'}（LLM二次判断：{'开启' if self.config.get('use_llm_political_filter', False) else '关闭'}）",
             f"轮询间隔：每 {self._poll_interval_minutes()} 分钟（{self._poll_interval_minutes() / 60:.1f} 小时）",
-            f"发送模式：{self.config.get('render_mode', 'auto')} | 白名单：{len(self._get_whitelist())} 个 | 已记录：{self.store.count_seen()} 条",
+            f"发送模式：{self.config.get('render_mode', 'auto')} | 白名单：{len(self._get_whitelist())} 个 | 已记录：{self.store.count_seen()} 条 | 待补发：{self.store.count_pending_deliveries()} 条",
         ]
         if states:
             lines.append("数据源状态：")

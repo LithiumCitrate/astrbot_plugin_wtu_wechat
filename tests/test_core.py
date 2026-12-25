@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -14,6 +17,7 @@ if str(ROOT) not in sys.path:
 from core.filters import match_political_keyword
 from core.formatter import format_latest_list, format_markdown, format_plain_text, render_article_card_png
 from core.models import Article, build_article_key, canonicalize_url
+from core.sender import can_send_to_target, download_cover_bytes, normalize_cover_image
 from core.sources import (
     parse_feed_document,
     parse_mp_appmsg_response,
@@ -294,6 +298,146 @@ class TestStoreAndFormatter(unittest.TestCase):
         self.assertNotIn("quiet_hours_enabled", schema)
         self.assertNotIn("quiet_start", schema)
         self.assertNotIn("quiet_end", schema)
+
+
+class TestSenderAndDeliveries(unittest.TestCase):
+    def test_store_deliveries_queue_and_partial_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PluginStore(os.path.join(tmp, "state.db"))
+            try:
+                art1 = Article(
+                    key="wtunews:1002:1",
+                    title="新闻一",
+                    url="https://news.wtu.edu.cn/info/1002/1.htm",
+                    source_id="wtu_news",
+                    source_name="学校新闻",
+                    account_name="武汉纺织大学新闻文化网",
+                    published_at=100,
+                )
+                art2 = Article(
+                    key="wtunews:1002:2",
+                    title="新闻二",
+                    url="https://news.wtu.edu.cn/info/1002/2.htm",
+                    source_id="wtu_news",
+                    source_name="学校新闻",
+                    account_name="武汉纺织大学新闻文化网",
+                    published_at=200,
+                )
+                store.record_articles("wtu_news", [art1, art2], pushed=False)
+                umos = ["p:GroupMessage:A", "p:GroupMessage:B"]
+                self.assertEqual(store.enqueue_deliveries("wtu_news", art1.key, umos), 2)
+                # Idempotent enqueue
+                self.assertEqual(store.enqueue_deliveries("wtu_news", art1.key, umos), 0)
+                self.assertEqual(store.enqueue_deliveries("wtu_news", art2.key, umos), 2)
+                self.assertEqual(store.count_pending_deliveries(), 4)
+                self.assertEqual(store.pending_umos(), set(umos))
+
+                # Group A succeeds on art1; Group B deferred (missing msg_id)
+                store.mark_delivery_sent("wtu_news", art1.key, "p:GroupMessage:A")
+                store.mark_delivery_deferred("wtu_news", art1.key, "p:GroupMessage:B", "no msg_id")
+                self.assertEqual(store.count_pending_deliveries("p:GroupMessage:B"), 2)
+                row = next(
+                    r for r in store.list_pending_deliveries(umo="p:GroupMessage:B")
+                    if r["article_key"] == art1.key
+                )
+                self.assertEqual(row["retries"], 0)
+
+                # Once B receives art1, art1 becomes pushed=1 while art2 remains pending
+                store.mark_delivery_sent("wtu_news", art1.key, "p:GroupMessage:B")
+                with store._conn:
+                    p1 = store._conn.execute(
+                        "SELECT pushed FROM seen_articles WHERE article_key = ?", (art1.key,)
+                    ).fetchone()["pushed"]
+                    p2 = store._conn.execute(
+                        "SELECT pushed FROM seen_articles WHERE article_key = ?", (art2.key,)
+                    ).fetchone()["pushed"]
+                self.assertEqual(p1, 1)
+                self.assertEqual(p2, 0)
+
+                # Retry cap transitions to failed
+                self.assertEqual(
+                    store.mark_delivery_retry("wtu_news", art2.key, "p:GroupMessage:A", "boom", max_retries=2),
+                    "pending",
+                )
+                self.assertEqual(
+                    store.mark_delivery_retry("wtu_news", art2.key, "p:GroupMessage:A", "boom", max_retries=2),
+                    "failed",
+                )
+            finally:
+                store.close()
+
+    def test_can_send_to_target_qq_official(self):
+        # Malformed bare ID rejected
+        ok, err = can_send_to_target(SimpleNamespace(), "5DAC99F856692C935D0173EE5DC15468")
+        self.assertFalse(ok)
+        self.assertIn("不合法", err)
+
+        class _FakeMeta:
+            id = "电子橘雪莉"
+            name = "qq_official"
+
+        inst = SimpleNamespace(
+            meta=lambda: _FakeMeta(),
+            _session_last_message_id={"g_cached": "m123"},
+            _session_scene={"g_cached": "group", "g_empty": "group"},
+            _allow_group_proactive_send=False,
+        )
+        ctx = SimpleNamespace(platform_manager=SimpleNamespace(platform_insts=[inst]))
+
+        self.assertFalse(can_send_to_target(ctx, "电子橘雪莉:GroupMessage:g_empty")[0])
+        self.assertTrue(can_send_to_target(ctx, "电子橘雪莉:GroupMessage:g_cached")[0])
+        self.assertTrue(can_send_to_target(ctx, "电子橘雪莉:FriendMessage:u_any")[0])
+
+        inst._allow_group_proactive_send = True
+        self.assertTrue(can_send_to_target(ctx, "电子橘雪莉:GroupMessage:g_empty")[0])
+
+    def test_normalize_cover_image_and_chunked_download(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed in local test env")
+
+        # Palette PNG wider than 1280px -> clean baseline RGB JPEG <= 1280px
+        src = Image.new("P", (1800, 900), color=12)
+        buf = io.BytesIO()
+        src.save(buf, format="PNG")
+        norm = normalize_cover_image(buf.getvalue(), max_width=1280, quality=85)
+        self.assertIsNotNone(norm)
+        self.assertTrue(norm.startswith(b"\xff\xd8\xff"))
+        with Image.open(io.BytesIO(norm)) as out_im:
+            self.assertEqual(out_im.format, "JPEG")
+            self.assertEqual(out_im.mode, "RGB")
+            self.assertEqual(out_im.width, 1280)
+
+        # Corrupt payload rejected cleanly
+        self.assertIsNone(normalize_cover_image(b"not an image"))
+
+        # Multi-chunk aiohttp stream must not truncate (regression test for read(n) bug)
+        payload_chunks = [b"A" * 16384, b"B" * 16384, b"C" * 10000]
+        expected = b"".join(payload_chunks)
+
+        class _FakeContent:
+            async def iter_chunked(self, size):
+                for c in payload_chunks:
+                    yield c
+
+        class _FakeResp:
+            status = 200
+            headers = {}
+            content = _FakeContent()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeSession:
+            def get(self, url, headers=None, proxy=None):
+                return _FakeResp()
+
+        got = asyncio.run(download_cover_bytes(_FakeSession(), "https://news.wtu.edu.cn/test.jpg"))
+        self.assertEqual(got, expected)
 
 
 if __name__ == "__main__":

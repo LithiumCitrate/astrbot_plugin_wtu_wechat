@@ -60,6 +60,21 @@ class PluginStore:
                     consecutive_failures INTEGER NOT NULL DEFAULT 0,
                     cached_fakeid TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS deliveries (
+                    source_id TEXT NOT NULL,
+                    article_key TEXT NOT NULL,
+                    umo TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    retries INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (source_id, article_key, umo)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_deliveries_status_umo
+                    ON deliveries (status, umo, created_at);
                 """
             )
             self._conn.commit()
@@ -280,3 +295,165 @@ class PluginStore:
             else:
                 row = self._conn.execute("SELECT COUNT(*) AS cnt FROM seen_articles").fetchone()
             return int(row["cnt"]) if row else 0
+
+    # --- Per-target deliveries queue ---
+
+    def enqueue_deliveries(
+        self,
+        source_id: str,
+        article_key: str,
+        umos: list[str],
+    ) -> int:
+        """Enqueue pending delivery records for each target UMO (idempotent)."""
+        clean_umos = [str(u).strip() for u in umos if str(u).strip()]
+        if not clean_umos:
+            return 0
+        now = int(time.time())
+        added = 0
+        with self._lock:
+            for umo in clean_umos:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO deliveries (
+                        source_id, article_key, umo, status, retries, last_error, created_at, updated_at
+                    ) VALUES (?, ?, ?, 'pending', 0, '', ?, ?)
+                    """,
+                    (source_id, article_key, umo, now, now),
+                )
+                added += cur.rowcount
+            self._conn.commit()
+        return added
+
+    def list_pending_deliveries(
+        self,
+        *,
+        umo: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return pending deliveries joined with seen_articles metadata (oldest first)."""
+        lim = max(1, int(limit))
+        with self._lock:
+            base_sql = """
+                SELECT
+                    d.source_id,
+                    d.article_key,
+                    d.umo,
+                    d.retries,
+                    d.last_error,
+                    d.created_at,
+                    s.title,
+                    s.url,
+                    s.summary,
+                    s.cover_url,
+                    s.account_name,
+                    s.published_at
+                FROM deliveries d
+                JOIN seen_articles s
+                  ON d.source_id = s.source_id AND d.article_key = s.article_key
+                WHERE d.status = 'pending'
+            """
+            if umo:
+                rows = self._conn.execute(
+                    base_sql + " AND d.umo = ? ORDER BY COALESCE(s.published_at, d.created_at) ASC, d.created_at ASC LIMIT ?",
+                    (umo, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    base_sql + " ORDER BY COALESCE(s.published_at, d.created_at) ASC, d.created_at ASC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def pending_umos(self) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT umo FROM deliveries WHERE status = 'pending'"
+            ).fetchall()
+            return {str(r["umo"]) for r in rows}
+
+    def count_pending_deliveries(self, umo: str | None = None) -> int:
+        with self._lock:
+            if umo:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM deliveries WHERE status = 'pending' AND umo = ?",
+                    (umo,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM deliveries WHERE status = 'pending'"
+                ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def mark_delivery_sent(self, source_id: str, article_key: str, umo: str) -> None:
+        now = int(time.time())
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE deliveries
+                SET status = 'sent', last_error = '', updated_at = ?
+                WHERE source_id = ? AND article_key = ? AND umo = ?
+                """,
+                (now, source_id, article_key, umo),
+            )
+            rem = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM deliveries
+                WHERE source_id = ? AND article_key = ? AND status = 'pending'
+                """,
+                (source_id, article_key),
+            ).fetchone()
+            if rem and int(rem["cnt"]) == 0:
+                self._conn.execute(
+                    "UPDATE seen_articles SET pushed = 1 WHERE source_id = ? AND article_key = ?",
+                    (source_id, article_key),
+                )
+            self._conn.commit()
+
+    def mark_delivery_deferred(
+        self,
+        source_id: str,
+        article_key: str,
+        umo: str,
+        error: str,
+    ) -> None:
+        """Keep delivery pending without consuming retry budget (e.g. missing QQ msg_id)."""
+        now = int(time.time())
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE deliveries
+                SET status = 'pending', last_error = ?, updated_at = ?
+                WHERE source_id = ? AND article_key = ? AND umo = ?
+                """,
+                ((error or "")[:500], now, source_id, article_key, umo),
+            )
+            self._conn.commit()
+
+    def mark_delivery_retry(
+        self,
+        source_id: str,
+        article_key: str,
+        umo: str,
+        error: str,
+        *,
+        max_retries: int = 10,
+    ) -> str:
+        """Increment retries and mark failed if max_retries is reached. Returns new status."""
+        now = int(time.time())
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT retries FROM deliveries WHERE source_id = ? AND article_key = ? AND umo = ?",
+                (source_id, article_key, umo),
+            ).fetchone()
+            retries = (int(row["retries"]) if row else 0) + 1
+            new_status = "failed" if retries >= max(1, max_retries) else "pending"
+            self._conn.execute(
+                """
+                UPDATE deliveries
+                SET status = ?, retries = ?, last_error = ?, updated_at = ?
+                WHERE source_id = ? AND article_key = ? AND umo = ?
+                """,
+                (new_status, retries, (error or "")[:500], now, source_id, article_key, umo),
+            )
+            self._conn.commit()
+            return new_status

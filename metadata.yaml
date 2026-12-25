@@ -1,7 +1,7 @@
 name: astrbot_plugin_wtu_wechat
 display_name: 武汉纺织大学新闻转发
 author: LithiumCitrate
-version: "1.3.0"
+version: "1.4.0"
 desc: 多平台武汉纺织大学新闻文化网（news.wtu.edu.cn）自动转发插件：自动过滤政治/党建/思政/廉政类新闻，仅转发校园、学术、综合、媒体报道等非政治新闻至白名单会话；默认每 60 分钟轮询一次，支持自定义间隔与多种消息渲染模式。
 short_desc: 转发武纺大新闻文化网非政治类新闻至白名单多平台聊天
 repo: https://github.com/LithiumCitrate/astrbot_plugin_wtu_wechat

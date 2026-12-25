@@ -373,6 +373,82 @@ class PluginStore:
                 ).fetchone()
             return int(row["cnt"]) if row else 0
 
+    def count_failed_deliveries(self, umo: str | None = None) -> int:
+        with self._lock:
+            if umo:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM deliveries WHERE status = 'failed' AND umo = ?",
+                    (umo,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM deliveries WHERE status = 'failed'"
+                ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def reset_failed_deliveries(self, umo: str | None = None) -> int:
+        """Move failed deliveries back to pending with retries reset so they can be retried."""
+        now = int(time.time())
+        with self._lock:
+            if umo:
+                cur = self._conn.execute(
+                    """
+                    UPDATE deliveries
+                    SET status = 'pending', retries = 0, last_error = '', updated_at = ?
+                    WHERE status = 'failed' AND umo = ?
+                    """,
+                    (now, umo),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE deliveries
+                    SET status = 'pending', retries = 0, last_error = '', updated_at = ?
+                    WHERE status = 'failed'
+                    """,
+                    (now,),
+                )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def prune_deliveries(self, *, max_age_days: int = 30) -> int:
+        """Remove completed (sent/failed) delivery rows older than max_age_days."""
+        cutoff = int(time.time()) - max(1, int(max_age_days)) * 86400
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                DELETE FROM deliveries
+                WHERE status IN ('sent', 'failed') AND updated_at < ?
+                """,
+                (cutoff,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def list_recent_pushed_titles(
+        self,
+        source_id: str,
+        *,
+        within_hours: int = 72,
+    ) -> list[str]:
+        """Return titles of articles pushed or queued within the recent time window."""
+        cutoff = int(time.time()) - max(1, int(within_hours)) * 3600
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT s.title
+                FROM seen_articles s
+                LEFT JOIN deliveries d
+                  ON s.source_id = d.source_id AND s.article_key = d.article_key
+                WHERE s.source_id = ?
+                  AND s.first_seen_at >= ?
+                  AND (s.pushed = 1 OR d.status IN ('pending', 'sent'))
+                ORDER BY s.first_seen_at DESC
+                """,
+                (source_id, cutoff),
+            ).fetchall()
+            return [str(r["title"]) for r in rows if r["title"]]
+
     def mark_delivery_sent(self, source_id: str, article_key: str, umo: str) -> None:
         now = int(time.time())
         with self._lock:

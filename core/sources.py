@@ -3,7 +3,8 @@ from __future__ import annotations
 import html as html_lib
 import re
 from datetime import datetime, timezone
-from typing import Any
+from difflib import SequenceMatcher
+from typing import Any, Iterable
 from urllib.parse import urljoin
 
 import aiohttp
@@ -40,6 +41,58 @@ _WTU_INFO_CAT_RE = re.compile(r"/info/(\d+)/(\d+)\.htm", re.I)
 _WTU_PUB_DATE_RE = re.compile(r"发布时间[：:]\s*(\d{4}[-./]\d{1,2}[-./]\d{1,2}(?:\s+\d{1,2}:\d{2})?)")
 _ISO_DATE_RE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_MEDIA_PREFIX_RE = re.compile(r"^\s*〖[^〗]{1,20}〗")
+_BRACKET_PREFIX_RE = re.compile(r"^\s*(?:〖[^〗]{1,20}〗|【[^】]{1,24}】\s*(?:\d{4}年第\d+期[：:])?)")
+_TITLE_STRIP_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+_BOILERPLATE_TOKENS = (
+    "武汉纺织大学",
+    "武纺大",
+    "我校",
+    "学校",
+    "湖北高校唯一",
+    "纺大",
+)
+
+
+def is_media_repost_title(title: str) -> bool:
+    """Return True if a title starts with an external media repost tag like 〖长江日报〗."""
+    return bool(_MEDIA_PREFIX_RE.match(title or ""))
+
+
+def _normalize_title_for_dedup(title: str) -> str:
+    s = _BRACKET_PREFIX_RE.sub("", (title or "").strip())
+    s = _TITLE_STRIP_RE.sub("", s).lower()
+    for tok in _BOILERPLATE_TOKENS:
+        s = s.replace(tok, "")
+    return s
+
+
+def find_similar_title(
+    title: str,
+    existing_titles: Iterable[str],
+    *,
+    min_common_len: int = 8,
+    min_ratio: float = 0.58,
+) -> str | None:
+    """Return the first recent title that describes the same event, or None."""
+    norm_a = _normalize_title_for_dedup(title)
+    if len(norm_a) < 8:
+        return None
+    for other in existing_titles:
+        norm_b = _normalize_title_for_dedup(other)
+        if len(norm_b) < 8:
+            continue
+        if norm_a == norm_b:
+            return other
+        sm = SequenceMatcher(None, norm_a, norm_b)
+        match = sm.find_longest_match(0, len(norm_a), 0, len(norm_b))
+        if match.size >= 9 or (
+            match.size >= min_common_len and match.size / max(1, min(len(norm_a), len(norm_b))) >= 0.45
+        ):
+            return other
+        if sm.ratio() >= min_ratio:
+            return other
+    return None
 
 
 def _clean_text(raw: str, max_len: int = 240) -> str:

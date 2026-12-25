@@ -23,6 +23,7 @@ from .core.sender import (
     download_cover_bytes,
     extract_platform_from_umo,
     normalize_cover_image,
+    parse_umo,
     send_article_to_target,
     send_plain_to_target,
 )
@@ -30,6 +31,8 @@ from .core.sources import (
     DEFAULT_WTU_NEWS_CATEGORIES,
     enrich_wtu_news_article,
     fetch_wtu_news_portal,
+    find_similar_title,
+    is_media_repost_title,
 )
 from .core.store import PluginStore
 
@@ -56,15 +59,38 @@ class WtuWechatForwarderPlugin(Star):
 
     async def initialize(self) -> None:
         self._stopping = False
+        st = self.store.get_source_state("wtu_news")
+        if st and st.get("last_check_at"):
+            try:
+                self._last_poll_at = float(st["last_check_at"])
+            except (TypeError, ValueError):
+                self._last_poll_at = 0.0
+
+        pruned = self.store.prune_deliveries(max_age_days=30)
+        if pruned > 0:
+            logger.info("[%s] 已清理 %d 条超过 30 天的历史投递记录", PLUGIN_NAME, pruned)
+
+        whitelist = self._get_whitelist()
+        invalid_umos = self._invalid_whitelist_entries(whitelist)
+        if invalid_umos:
+            logger.warning(
+                "[%s] 检测到 %d 个格式无效的白名单会话（需为 平台ID:消息类型:会话ID）：%s",
+                PLUGIN_NAME,
+                len(invalid_umos),
+                ", ".join(invalid_umos[:5]),
+            )
+
         self._bg_task = asyncio.create_task(self._scheduler_loop(), name="wtu_news_scheduler")
+        last_check_str = format_timestamp(self._last_poll_at, self._tz_offset()) if self._last_poll_at else "无"
         logger.info(
-            "[%s] 已启动：来源=%s，政治过滤=%s（LLM=%s），轮询间隔=%d分钟，白名单=%d个",
+            "[%s] 已启动：来源=%s，政治过滤=%s（LLM=%s），轮询间隔=%d分钟，白名单=%d个（上次检查：%s）",
             PLUGIN_NAME,
             self._account_name(),
             "开" if bool(self.config.get("filter_political_enabled", True)) else "关",
             "开" if bool(self.config.get("use_llm_political_filter", False)) else "关",
             self._poll_interval_minutes(),
-            len(self._get_whitelist()),
+            len(whitelist),
+            last_check_str,
         )
 
     async def terminate(self) -> None:
@@ -159,6 +185,15 @@ class WtuWechatForwarderPlugin(Star):
         if not isinstance(cfg_list, list):
             cfg_list = []
         return self.store.merged_whitelist([str(x) for x in cfg_list])
+
+    @staticmethod
+    def _is_valid_umo(umo: str) -> bool:
+        platform_id, msg_type, session_id = parse_umo(umo)
+        return bool(platform_id and msg_type and session_id)
+
+    def _invalid_whitelist_entries(self, whitelist: list[str] | None = None) -> list[str]:
+        items = whitelist if whitelist is not None else self._get_whitelist()
+        return [u for u in items if not self._is_valid_umo(u)]
 
     def _is_admin(self, event: AstrMessageEvent) -> bool:
         if not bool(self.config.get("admin_only_manage", True)):
@@ -380,9 +415,11 @@ class WtuWechatForwarderPlugin(Star):
                 "busy": False,
                 "sources_total": 1,
                 "sources_ok": 0,
+                "fetched_total": 0,
                 "baselined": 0,
                 "new_found": 0,
                 "filtered_political": 0,
+                "deduped_repost": 0,
                 "pushed_articles": 0,
                 "send_ok": 0,
                 "send_fail": 0,
@@ -403,6 +440,7 @@ class WtuWechatForwarderPlugin(Star):
                     logger.warning("[%s] 数据源抓取失败 [%s]: %s", PLUGIN_NAME, res.source_name, res.error)
                 else:
                     summary["sources_ok"] = 1
+                    summary["fetched_total"] = len(res.articles)
                     state = self.store.get_source_state(res.source_id)
                     initialized = bool(state and state.get("initialized"))
 
@@ -439,9 +477,37 @@ class WtuWechatForwarderPlugin(Star):
                             round_keys.add(art.key)
                             raw_new.append((res.source_id, art))
 
+                # Optional media repost / cross-category similar title dedup
+                skip_reposts = bool(self.config.get("skip_media_reposts", False))
+                dedup_similar = bool(self.config.get("dedup_similar_titles", True))
+                recent_titles: list[str] = (
+                    self.store.list_recent_pushed_titles("wtu_news", within_hours=72)
+                    if dedup_similar
+                    else []
+                )
+
                 # Enrich & filter political news
                 pending_to_push: list[tuple[str, Article]] = []
                 for sid, art in raw_new:
+                    if skip_reposts and is_media_repost_title(art.title):
+                        summary["deduped_repost"] += 1
+                        self.store.record_articles(sid, [art], pushed=False, retention=retention)
+                        logger.info("[%s] 已跳过媒体转载新闻：%s", PLUGIN_NAME, art.title)
+                        continue
+
+                    if dedup_similar:
+                        sim_match = find_similar_title(art.title, recent_titles)
+                        if sim_match:
+                            summary["deduped_repost"] += 1
+                            self.store.record_articles(sid, [art], pushed=False, retention=retention)
+                            logger.info(
+                                "[%s] 已跳过相似标题新闻：%s（匹配：%s）",
+                                PLUGIN_NAME,
+                                art.title,
+                                sim_match,
+                            )
+                            continue
+
                     # Fast title-level keyword check first (saves detail HTTP requests)
                     is_pol, reason = await self._check_political(art, allow_llm=False)
                     if is_pol:
@@ -463,6 +529,8 @@ class WtuWechatForwarderPlugin(Star):
                         continue
 
                     pending_to_push.append((sid, art))
+                    if dedup_similar and art.title:
+                        recent_titles.append(art.title)
 
                 summary["new_found"] = len(pending_to_push)
 
@@ -495,7 +563,32 @@ class WtuWechatForwarderPlugin(Star):
                     summary["send_fail"] = fstats["send_fail"]
                     summary["deferred"] = fstats["deferred"]
 
+                self.store.prune_deliveries(max_age_days=30)
                 summary["pending_total"] = self.store.count_pending_deliveries()
+
+                if summary["sources_ok"] > 0 and summary["baselined"] == 0:
+                    if summary["send_ok"] or summary["send_fail"] or summary["deferred"]:
+                        logger.info(
+                            "[%s] 轮询完成：新发现 %d 条，政治过滤 %d 条，转载/相似去重 %d 条，推进 %d 篇（成功 %d / 失败 %d / 暂缓 %d / 待补发 %d）",
+                            PLUGIN_NAME,
+                            summary["new_found"],
+                            summary["filtered_political"],
+                            summary["deduped_repost"],
+                            summary["pushed_articles"],
+                            summary["send_ok"],
+                            summary["send_fail"],
+                            summary["deferred"],
+                            summary["pending_total"],
+                        )
+                    else:
+                        logger.info(
+                            "[%s] 轮询完成：无新新闻（抓取 %d 条，政治过滤 %d 条，转载/相似去重 %d 条，待补发 %d 条）",
+                            PLUGIN_NAME,
+                            summary["fetched_total"],
+                            summary["filtered_political"],
+                            summary["deduped_repost"],
+                            summary["pending_total"],
+                        )
                 return summary
 
     # --- Passive listener for QQOfficial auto-redelivery ---
@@ -566,7 +659,8 @@ class WtuWechatForwarderPlugin(Star):
             return
         lines = [f"当前新闻转发白名单（共 {len(whitelist)} 个）："]
         for i, umo in enumerate(whitelist, 1):
-            lines.append(f"{i}. {umo}")
+            suffix = "" if self._is_valid_umo(umo) else "（格式无效）"
+            lines.append(f"{i}. {umo}{suffix}")
         yield event.plain_result("\n".join(lines))
 
     @wtu.command("check")
@@ -581,7 +675,7 @@ class WtuWechatForwarderPlugin(Star):
             return
         lines = [
             f"检查完成：数据源 {res['sources_ok']}/{res['sources_total']} 正常",
-            f"新建基线：{res['baselined']} 条 | 过滤政治类：{res['filtered_political']} 条",
+            f"新建基线：{res['baselined']} 条 | 政治过滤：{res['filtered_political']} 条 | 转载/相似去重：{res.get('deduped_repost', 0)} 条",
             f"待推送新新闻：{res['new_found']} 条 | 本轮推进：{res['pushed_articles']} 篇",
             f"投递统计：成功 {res['send_ok']} 次 / 失败 {res['send_fail']} 次 / 暂缓 {res.get('deferred', 0)} 次",
             f"白名单：{res['whitelist_count']} 个 | 待补发队列：{res.get('pending_total', 0)} 条",
@@ -589,6 +683,26 @@ class WtuWechatForwarderPlugin(Star):
         if res.get("errors"):
             lines.append("异常信息：" + "；".join(res["errors"][:3]))
         yield event.plain_result("\n".join(lines))
+
+    @wtu.command("retry")
+    async def cmd_retry(self, event: AstrMessageEvent):
+        if not self._is_admin(event):
+            yield event.plain_result("权限不足：仅管理员可重试失败投递。")
+            return
+        reset_count = self.store.reset_failed_deliveries()
+        self._pending_umos = self.store.pending_umos()
+        pending_now = self.store.count_pending_deliveries()
+        if reset_count == 0 and pending_now == 0:
+            yield event.plain_result("当前没有失败或待补发的投递记录。")
+            return
+        async with self._create_http_session() as session:
+            fstats = await self._flush_pending_deliveries(
+                session,
+                max_per_target=self._max_push_per_round(),
+            )
+        yield event.plain_result(
+            f"已重置失败记录 {reset_count} 条，本轮补发：成功 {fstats['send_ok']} 次 / 失败 {fstats['send_fail']} 次 / 暂缓 {fstats['deferred']} 次；剩余待补发：{self.store.count_pending_deliveries()} 条。"
+        )
 
     @wtu.command("latest")
     async def cmd_latest(self, event: AstrMessageEvent, count: int = 5):
@@ -637,14 +751,20 @@ class WtuWechatForwarderPlugin(Star):
             yield event.plain_result("权限不足：仅管理员可查看插件运行状态。")
             return
         tz = self._tz_offset()
+        whitelist = self._get_whitelist()
+        invalid_umos = self._invalid_whitelist_entries(whitelist)
+        failed_cnt = self.store.count_failed_deliveries()
         lines = [
             f"插件状态：{'启用' if self.config.get('enabled', True) else '已暂停'}",
             f"新闻来源：{self._account_name()}",
             f"监控栏目：{', '.join(self._news_categories())}",
             f"政治过滤：{'开启' if self.config.get('filter_political_enabled', True) else '关闭'}（LLM二次判断：{'开启' if self.config.get('use_llm_political_filter', False) else '关闭'}）",
+            f"去重策略：跳过转载={'开启' if self.config.get('skip_media_reposts', False) else '关闭'} | 72h相似去重={'开启' if self.config.get('dedup_similar_titles', True) else '关闭'}",
             f"轮询间隔：每 {self._poll_interval_minutes()} 分钟（{self._poll_interval_minutes() / 60:.1f} 小时）",
-            f"发送模式：{self.config.get('render_mode', 'auto')} | 白名单：{len(self._get_whitelist())} 个 | 已记录：{self.store.count_seen()} 条 | 待补发：{self.store.count_pending_deliveries()} 条",
+            f"发送模式：{self.config.get('render_mode', 'auto')} | 白名单：{len(whitelist)} 个 | 已记录：{self.store.count_seen()} 条 | 待补发：{self.store.count_pending_deliveries()} 条 | 失败：{failed_cnt} 条",
         ]
+        if invalid_umos:
+            lines.append(f"⚠ 白名单格式异常（{len(invalid_umos)} 个）：{', '.join(invalid_umos[:3])}")
         st = self.store.get_source_state("wtu_news")
         if st:
             t_ok = format_timestamp(st.get("last_success_at"), tz) or "无"
@@ -676,6 +796,7 @@ class WtuWechatForwarderPlugin(Star):
                     "/wtu remove   - 将当前聊天移出白名单（管理员）",
                     "/wtu list     - 查看白名单会话列表（管理员）",
                     "/wtu check    - 立即检查并推送非政治类新闻（管理员）",
+                    "/wtu retry    - 重试队列中已失败的投递（管理员）",
                     "/wtu latest n - 查看最近 n 条非政治类新闻（默认 5，最多 10）",
                     "/wtu status   - 查看轮询/过滤/数据源状态（管理员）",
                     "/wtu test     - 测试当前会话主动推送能力（管理员）",

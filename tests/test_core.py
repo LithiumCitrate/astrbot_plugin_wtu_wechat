@@ -29,7 +29,12 @@ from core.filters import match_political_keyword
 from core.formatter import format_latest_list, format_markdown, format_plain_text, render_article_card_png
 from core.models import Article, build_article_key, canonicalize_url
 from core.sender import can_send_to_target, download_cover_bytes, normalize_cover_image
-from core.sources import parse_wtu_news_detail, parse_wtu_news_list
+from core.sources import (
+    find_similar_title,
+    is_media_repost_title,
+    parse_wtu_news_detail,
+    parse_wtu_news_list,
+)
 from core.store import PluginStore
 
 
@@ -118,6 +123,30 @@ class TestWtuNewsAndFilter(unittest.TestCase):
                 "学校召开专题工作会议",
                 "会议围绕全面从严治党和中央八项规定精神落实进行了部署。",
             )
+        )
+
+    def test_repost_and_similar_title_dedup(self):
+        self.assertTrue(is_media_repost_title("〖长江日报〗平均年龄不到35岁，武汉纺织大学团队获表彰"))
+        self.assertFalse(is_media_repost_title("我校全国重点实验室团队荣膺“全国杰出专业技术团队”"))
+
+        recent = [
+            "我校全国重点实验室团队荣膺“全国杰出专业技术团队”",
+            "【学术聚焦】2026年第58期：夏治刚教授课题组在液态金属纺纱加工领域取得新突破",
+            "服装学院赴江苏华瑞时尚集团、东南大学艺术学院调研交流",
+        ]
+        # Duplicate coverage across xxxw.htm & mtbd.htm should match
+        self.assertIsNotNone(
+            find_similar_title("〖长江日报〗平均年龄不到35岁，武汉纺织大学全国重点实验室团队获表彰", recent)
+        )
+        self.assertIsNotNone(
+            find_similar_title("〖楚天都市报〗湖北高校唯一！武汉纺织大学团队获评“全国杰出专业技术团队”", recent)
+        )
+        # Distinct academic & campus articles must NOT falsely match
+        self.assertIsNone(
+            find_similar_title("【学术聚焦】2026年第57期：计算机与人工智能学院胡新荣教授团队发表新成果", recent)
+        )
+        self.assertIsNone(
+            find_similar_title("〖楚天都市报〗不搞简单“相加”！武汉一高校将传媒学院和外国语学院合并", recent)
         )
 
 
@@ -260,6 +289,23 @@ class TestSenderAndDeliveries(unittest.TestCase):
                     store.mark_delivery_retry("wtu_news", art2.key, "p:GroupMessage:A", "boom", max_retries=2),
                     "failed",
                 )
+                self.assertEqual(store.count_failed_deliveries(), 1)
+                self.assertEqual(store.reset_failed_deliveries(), 1)
+                self.assertEqual(store.count_failed_deliveries(), 0)
+                self.assertEqual(store.count_pending_deliveries("p:GroupMessage:A"), 1)
+
+                # Recent pushed titles window & pruning old completed deliveries
+                recent_titles = store.list_recent_pushed_titles("wtu_news", within_hours=72)
+                self.assertIn("新闻一", recent_titles)
+                self.assertIn("新闻二", recent_titles)
+                old_ts = 1000
+                with store._conn:
+                    store._conn.execute(
+                        "UPDATE deliveries SET status = 'sent', updated_at = ? WHERE article_key = ?",
+                        (old_ts, art1.key),
+                    )
+                self.assertEqual(store.prune_deliveries(max_age_days=30), 2)
+                self.assertEqual(store.count_pending_deliveries(), 2)
             finally:
                 store.close()
 

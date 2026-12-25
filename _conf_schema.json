@@ -106,6 +106,18 @@
     "hint": "防止批量更新时刷屏；超出部分留在待补发队列中顺延推送。",
     "default": 5
   },
+  "skip_media_reposts": {
+    "description": "跳过媒体转载新闻（〖媒体名〗开头）",
+    "type": "bool",
+    "hint": "开启后直接跳过如“〖长江日报〗…”“〖楚天都市报〗…”等外部媒体转载条目；默认关闭，配合相似标题去重即可兼顾独有媒体报道与防刷屏。",
+    "default": false
+  },
+  "dedup_similar_titles": {
+    "description": "72 小时内相似标题自动去重",
+    "type": "bool",
+    "hint": "开启后同一事件在学校新闻、媒体报道等多栏目重复出现时，仅推送首次出现的一条。",
+    "default": true
+  },
   "http_proxy": {
     "description": "HTTP 代理地址（可选）",
     "type": "string",

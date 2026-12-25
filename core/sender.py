@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import io
-import logging
 from typing import Any
 
 import aiohttp
 
+from astrbot.api import logger
+
 from .formatter import format_markdown, format_plain_text, render_article_card_png
 from .models import Article
-
-logger = logging.getLogger(__name__)
 
 # AstrBot platform IDs that use QQ Official Bot API semantics
 QQ_OFFICIAL_PLATFORMS = {"qq_official", "qq_official_webhook"}
@@ -240,7 +240,7 @@ async def send_article_to_target(
         elif article.cover_url:
             raw_cover = await download_cover_bytes(http_session, article.cover_url, proxy=proxy)
             if raw_cover:
-                cover_bytes = normalize_cover_image(raw_cover)
+                cover_bytes = await asyncio.to_thread(normalize_cover_image, raw_cover)
 
     plain_text = format_plain_text(
         article,
@@ -250,7 +250,8 @@ async def send_article_to_target(
 
     try:
         if effective_mode == "image":
-            card_png = render_article_card_png(
+            card_png = await asyncio.to_thread(
+                render_article_card_png,
                 article,
                 cover_bytes=cover_bytes,
                 include_link=include_link,

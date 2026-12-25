@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import logging
 import re
 from typing import Any, Iterable
 
-logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 # Curated high-precision keywords for filtering political / party-building /
 # ideological / anti-corruption news on Chinese university news portals,

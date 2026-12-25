@@ -8,14 +8,14 @@
   "enabled": {
     "description": "是否启用自动轮询转发",
     "type": "bool",
-    "hint": "关闭后仍可通过指令手动查看最新新闻。",
+    "hint": "关闭后仍可通过 /wtu latest 手动查看最新新闻。",
     "default": true
   },
   "poll_interval_minutes": {
     "description": "轮询间隔（分钟）",
     "type": "int",
-    "hint": "默认 360 分钟（6 小时）一次，可在设置中自定义。最小 5 分钟。",
-    "default": 360
+    "hint": "默认 60 分钟（1 小时）一次，可在设置中自定义。最小 5 分钟。",
+    "default": 60
   },
   "initial_delay_seconds": {
     "description": "启动后首次检查延迟（秒）",
@@ -26,20 +26,14 @@
   "skip_initial_push": {
     "description": "首次运行仅建立基线不推送历史新闻",
     "type": "bool",
-    "hint": "强烈建议开启，避免首次启动或新增订阅源时把历史新闻一次性刷屏推送到群聊。",
+    "hint": "强烈建议开启，避免首次启动时把历史新闻一次性刷屏推送到群聊。",
     "default": true
   },
   "whitelist_sessions": {
     "description": "白名单聊天列表（unified_msg_origin）",
     "type": "list",
-    "hint": "支持多平台混合填写。推荐直接在目标群聊/私聊发送 /wtu add 自动加入；也可在此手动填入 unified_msg_origin。",
+    "hint": "支持多平台混合填写。推荐直接在目标群聊/私聊发送 /wtu add 自动加入；也可在此手动填入完整的 平台ID:消息类型:会话ID。",
     "default": []
-  },
-  "enable_wtu_news_source": {
-    "description": "启用武纺大新闻文化网（news.wtu.edu.cn，默认主源）",
-    "type": "bool",
-    "hint": "免登录直接抓取武汉纺织大学新闻文化网每日更新。",
-    "default": true
   },
   "wtu_news_categories": {
     "description": "抓取的新闻文化网栏目列表",
@@ -109,56 +103,8 @@
   "max_push_per_round": {
     "description": "单轮最大推送条数",
     "type": "int",
-    "hint": "防止批量更新时刷屏。",
+    "hint": "防止批量更新时刷屏；超出部分留在待补发队列中顺延推送。",
     "default": 5
-  },
-  "enable_wtu_site_source": {
-    "description": "额外启用武纺大官网精选公众号源（可选）",
-    "type": "bool",
-    "hint": "默认关闭；如需同步关注 www.wtu.edu.cn 首页精选微信推文可开启。",
-    "default": false
-  },
-  "wtu_site_include_news": {
-    "description": "官网源同时包含新闻网中的微信推文链接",
-    "type": "bool",
-    "hint": "仅在开启 enable_wtu_site_source 时生效。",
-    "default": false
-  },
-  "rss_urls": {
-    "description": "RSS / Atom / JSON Feed 订阅地址列表（可选）",
-    "type": "list",
-    "hint": "可填入 WeWe-RSS、we-mp-rss、RSSHub 等生成的额外订阅源。",
-    "default": []
-  },
-  "rss_bearer_token": {
-    "description": "RSS 源 Bearer Token（可选）",
-    "type": "string",
-    "hint": "如果自建 RSS 服务启用了 Authorization: Bearer 鉴权，在此填写。",
-    "default": ""
-  },
-  "mp_api_enabled": {
-    "description": "启用微信公众平台后台官方接口（可选）",
-    "type": "bool",
-    "hint": "直接调用 mp.weixin.qq.com/cgi-bin/appmsg 获取公众号推文，需自备 Cookie 和 Token。",
-    "default": false
-  },
-  "mp_api_cookie": {
-    "description": "微信公众平台后台 Cookie",
-    "type": "string",
-    "hint": "登录 mp.weixin.qq.com 后从浏览器开发者工具复制完整 Cookie。",
-    "default": ""
-  },
-  "mp_api_token": {
-    "description": "微信公众平台后台 Token",
-    "type": "string",
-    "hint": "登录 mp.weixin.qq.com 后 URL 中的 token 参数。",
-    "default": ""
-  },
-  "mp_api_fakeid": {
-    "description": "目标公众号 fakeid（可选）",
-    "type": "string",
-    "hint": "留空时将按 account_name 自动调用 searchbiz 查找并缓存。",
-    "default": ""
   },
   "http_proxy": {
     "description": "HTTP 代理地址（可选）",
@@ -173,7 +119,7 @@
     "default": 20
   },
   "dedup_retention": {
-    "description": "每源保留的去重记录数",
+    "description": "保留的去重记录数",
     "type": "int",
     "hint": "默认保留最近 1000 条已见新闻指纹。",
     "default": 1000
@@ -189,11 +135,5 @@
     "type": "float",
     "hint": "北京时间填 8.0。",
     "default": 8.0
-  },
-  "allow_private_rss_hosts": {
-    "description": "允许访问内网/本机 RSS 地址",
-    "type": "bool",
-    "hint": "当你把 WeWe-RSS 或 we-mp-rss 部署在同一台服务器时请保持开启。",
-    "default": true
   }
 }

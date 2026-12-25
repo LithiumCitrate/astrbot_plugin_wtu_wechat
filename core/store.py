@@ -150,45 +150,35 @@ class PluginStore:
             ).fetchone()
             return dict(row) if row else None
 
-    def list_source_states(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM source_state ORDER BY source_id ASC"
-            ).fetchall()
-            return [dict(r) for r in rows]
-
     def mark_source_success(
         self,
         source_id: str,
         source_name: str,
         *,
         initialized: bool = True,
-        cached_fakeid: str = "",
     ) -> None:
         now = int(time.time())
         with self._lock:
             prev = self._conn.execute(
-                "SELECT initialized, cached_fakeid FROM source_state WHERE source_id = ?",
+                "SELECT initialized FROM source_state WHERE source_id = ?",
                 (source_id,),
             ).fetchone()
             new_init = 1 if (initialized or (prev and prev["initialized"])) else 0
-            new_fakeid = cached_fakeid or (prev["cached_fakeid"] if prev else "")
             self._conn.execute(
                 """
                 INSERT INTO source_state (
                     source_id, source_name, initialized, last_check_at,
-                    last_success_at, last_error, consecutive_failures, cached_fakeid
-                ) VALUES (?, ?, ?, ?, ?, '', 0, ?)
+                    last_success_at, last_error, consecutive_failures
+                ) VALUES (?, ?, ?, ?, ?, '', 0)
                 ON CONFLICT(source_id) DO UPDATE SET
                     source_name = excluded.source_name,
                     initialized = excluded.initialized,
                     last_check_at = excluded.last_check_at,
                     last_success_at = excluded.last_success_at,
                     last_error = '',
-                    consecutive_failures = 0,
-                    cached_fakeid = excluded.cached_fakeid
+                    consecutive_failures = 0
                 """,
-                (source_id, source_name, new_init, now, now, new_fakeid),
+                (source_id, source_name, new_init, now, now),
             )
             self._conn.commit()
 
@@ -196,25 +186,24 @@ class PluginStore:
         now = int(time.time())
         with self._lock:
             prev = self._conn.execute(
-                "SELECT consecutive_failures, initialized, cached_fakeid FROM source_state WHERE source_id = ?",
+                "SELECT consecutive_failures, initialized FROM source_state WHERE source_id = ?",
                 (source_id,),
             ).fetchone()
             fails = (prev["consecutive_failures"] if prev else 0) + 1
             init = prev["initialized"] if prev else 0
-            fakeid = prev["cached_fakeid"] if prev else ""
             self._conn.execute(
                 """
                 INSERT INTO source_state (
                     source_id, source_name, initialized, last_check_at,
-                    last_success_at, last_error, consecutive_failures, cached_fakeid
-                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
+                    last_success_at, last_error, consecutive_failures
+                ) VALUES (?, ?, ?, ?, NULL, ?, ?)
                 ON CONFLICT(source_id) DO UPDATE SET
                     source_name = excluded.source_name,
                     last_check_at = excluded.last_check_at,
                     last_error = excluded.last_error,
                     consecutive_failures = excluded.consecutive_failures
                 """,
-                (source_id, source_name, init, now, (error or "")[:500], fails, fakeid),
+                (source_id, source_name, init, now, (error or "")[:500], fails),
             )
             self._conn.commit()
 

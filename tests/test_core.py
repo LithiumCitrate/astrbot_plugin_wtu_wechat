@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,18 +15,21 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# Allow standalone unit tests to run outside an AstrBot runtime
+if "astrbot.api" not in sys.modules:
+    import logging
+
+    astrbot_mod = sys.modules.setdefault("astrbot", types.ModuleType("astrbot"))
+    api_mod = types.ModuleType("astrbot.api")
+    api_mod.logger = logging.getLogger("astrbot_test")
+    astrbot_mod.api = api_mod
+    sys.modules["astrbot.api"] = api_mod
+
 from core.filters import match_political_keyword
 from core.formatter import format_latest_list, format_markdown, format_plain_text, render_article_card_png
 from core.models import Article, build_article_key, canonicalize_url
 from core.sender import can_send_to_target, download_cover_bytes, normalize_cover_image
-from core.sources import (
-    parse_feed_document,
-    parse_mp_appmsg_response,
-    parse_wtu_homepage_wechat,
-    parse_wtu_news_detail,
-    parse_wtu_news_list,
-    parse_wtu_news_wechat,
-)
+from core.sources import parse_wtu_news_detail, parse_wtu_news_list
 from core.store import PluginStore
 
 
@@ -37,18 +41,12 @@ class TestModels(unittest.TestCase):
         self.assertEqual(build_article_key(u1), "wtunews:1002:152297")
         self.assertEqual(build_article_key(u1), build_article_key(u2))
 
-    def test_canonicalize_and_key_wechat_short(self):
-        u1 = "http://mp.weixin.qq.com/s/-ali62zYVj3QDL-extbHXw?from=singlemessage#rd"
-        u2 = "https://mp.weixin.qq.com/s/-ali62zYVj3QDL-extbHXw"
+    def test_canonicalize_and_key_generic_url(self):
+        u1 = "https://example.com/news/123#section"
+        u2 = "https://example.com/news/123"
         self.assertEqual(canonicalize_url(u1), u2)
+        self.assertTrue(build_article_key(u1).startswith("url:"))
         self.assertEqual(build_article_key(u1), build_article_key(u2))
-        self.assertEqual(build_article_key(u1), "wx:s:-ali62zYVj3QDL-extbHXw")
-
-    def test_canonicalize_and_key_wechat_long(self):
-        u1 = "https://mp.weixin.qq.com/s?__biz=MjM5NjQ0MTg5Mw==&mid=2650901067&idx=1&sn=abc&chksm=xyz&scene=23"
-        u2 = "https://mp.weixin.qq.com/s?__biz=MjM5NjQ0MTg5Mw==&mid=2650901067&idx=1&sn=abc"
-        self.assertEqual(canonicalize_url(u1), u2)
-        self.assertEqual(build_article_key(u1), "wx:MjM5NjQ0MTg5Mw==:2650901067:1")
 
 
 class TestWtuNewsAndFilter(unittest.TestCase):
@@ -123,118 +121,6 @@ class TestWtuNewsAndFilter(unittest.TestCase):
         )
 
 
-class TestSources(unittest.TestCase):
-    def test_parse_rss2(self):
-        xml = """<?xml version="1.0" encoding="UTF-8"?>
-        <rss version="2.0">
-          <channel>
-            <title>武汉纺织大学</title>
-            <item>
-              <title>纺大初雪来啦！</title>
-              <link>https://mp.weixin.qq.com/s/testSnow1</link>
-              <description><![CDATA[<p>阳光校区银装素裹</p><img src="https://mmbiz.qpic.cn/cover.jpg"/>]]></description>
-              <pubDate>Fri, 18 Dec 2026 02:30:00 +0000</pubDate>
-            </item>
-          </channel>
-        </rss>"""
-        items = parse_feed_document(xml, source_id="rss:1", source_name="test", account_name="武汉纺织大学")
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0].title, "纺大初雪来啦！")
-        self.assertEqual(items[0].cover_url, "https://mmbiz.qpic.cn/cover.jpg")
-        self.assertIn("银装素裹", items[0].summary)
-        self.assertIsNotNone(items[0].published_at)
-
-    def test_parse_atom(self):
-        xml = """<?xml version="1.0" encoding="UTF-8"?>
-        <feed xmlns="http://www.w3.org/2005/Atom">
-          <title>武汉纺织大学</title>
-          <entry>
-            <id>tag:1</id>
-            <title>考研加油</title>
-            <link rel="alternate" href="https://mp.weixin.qq.com/s/atomPost1"/>
-            <published>2026-12-20T08:00:00Z</published>
-            <summary>祝你一战成硕</summary>
-          </entry>
-        </feed>"""
-        items = parse_feed_document(xml, source_id="rss:2", source_name="atom", account_name="武汉纺织大学")
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0].key, "wx:s:atomPost1")
-        self.assertEqual(items[0].summary, "祝你一战成硕")
-
-    def test_parse_json_feed(self):
-        doc = {
-            "version": "https://jsonfeed.org/version/1.1",
-            "title": "武汉纺织大学",
-            "items": [
-                {
-                    "id": "1",
-                    "url": "https://mp.weixin.qq.com/s/jsonPost1",
-                    "title": "校园通知",
-                    "summary": "期末考试安排已发布",
-                    "image": "https://example.com/a.png",
-                    "date_published": "2026-12-21T10:00:00+08:00",
-                }
-            ],
-        }
-        items = parse_feed_document(
-            json.dumps(doc, ensure_ascii=False),
-            source_id="rss:3",
-            source_name="jf",
-            account_name="武汉纺织大学",
-        )
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0].cover_url, "https://example.com/a.png")
-
-    def test_parse_wtu_homepage_wechat(self):
-        html = """
-        <div class="rong2 flex">
-          <a href="https://mp.weixin.qq.com/s/-ali62zYVj3QDL-extbHXw" target="_blank">
-            <span style="background-image: url(/__local/cover1.jpg);"></span>
-            <div class="rongtitle ico2"><h3>纺大，初雪！</h3><p>微信公众号</p></div>
-          </a>
-        </div>
-        <div class="rong1">
-          <a href="https://mp.weixin.qq.com/s/-ali62zYVj3QDL-extbHXw" target="_blank">
-            <span style="background-image: url(/__local/cover1.jpg);"></span>
-            <div class="rongtitle ico2"><time class="din2">2026年12月18日</time><h3>纺大，初雪！</h3></div>
-          </a>
-        </div>
-        <a href="https://mp.weixin.qq.com/s/hbrbRepost">〖湖北日报〗某媒体报道</a>
-        """
-        items = parse_wtu_homepage_wechat(html)
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0].title, "纺大，初雪！")
-        self.assertEqual(items[0].cover_url, "https://www.wtu.edu.cn/__local/cover1.jpg")
-        self.assertIsNotNone(items[0].published_at)
-
-    def test_parse_wtu_news_wechat(self):
-        html = """
-        <a href="https://mp.weixin.qq.com/s/9nKxKckbIoYAEg9Ysd9Bjw">朱建勋：四十余载锻“天衣”</a>
-        <a href="https://mp.weixin.qq.com/s/x9uovJ--slyVa46-gr_LAw">〖湖北日报〗转载</a>
-        """
-        items = parse_wtu_news_wechat(html)
-        self.assertEqual(len(items), 1)
-        self.assertIn("朱建勋", items[0].title)
-
-    def test_parse_mp_appmsg_response(self):
-        data = {
-            "base_resp": {"ret": 0, "err_msg": "ok"},
-            "app_msg_list": [
-                {
-                    "title": "校庆公告",
-                    "link": "https://mp.weixin.qq.com/s/mpAnnounce1",
-                    "digest": "欢迎校友回家",
-                    "cover": "https://mmbiz.qpic.cn/c.jpg",
-                    "update_time": 1797561600,
-                }
-            ],
-        }
-        items = parse_mp_appmsg_response(data)
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0].title, "校庆公告")
-        self.assertEqual(items[0].summary, "欢迎校友回家")
-
-
 class TestStoreAndFormatter(unittest.TestCase):
     def test_store_whitelist_and_dedup(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -261,6 +147,10 @@ class TestStoreAndFormatter(unittest.TestCase):
                 store.record_articles("wtu_news", [art], pushed=True)
                 self.assertTrue(store.is_seen("wtu_news", art.key))
                 self.assertEqual(store.count_seen("wtu_news"), 1)
+                store.mark_source_success("wtu_news", "武汉纺织大学新闻文化网", initialized=True)
+                st = store.get_source_state("wtu_news")
+                self.assertIsNotNone(st)
+                self.assertEqual(st["initialized"], 1)
             finally:
                 store.close()
 
@@ -291,13 +181,24 @@ class TestStoreAndFormatter(unittest.TestCase):
             self.assertTrue(png.startswith(b"\x89PNG"))
 
         schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
-        self.assertTrue(schema["enable_wtu_news_source"]["default"])
         self.assertTrue(schema["filter_political_enabled"]["default"])
-        self.assertFalse(schema["enable_wtu_site_source"]["default"])
-        self.assertEqual(schema["poll_interval_minutes"]["default"], 360)
-        self.assertNotIn("quiet_hours_enabled", schema)
-        self.assertNotIn("quiet_start", schema)
-        self.assertNotIn("quiet_end", schema)
+        self.assertEqual(schema["poll_interval_minutes"]["default"], 60)
+        for removed in (
+            "enable_wtu_news_source",
+            "enable_wtu_site_source",
+            "wtu_site_include_news",
+            "rss_urls",
+            "rss_bearer_token",
+            "allow_private_rss_hosts",
+            "mp_api_enabled",
+            "mp_api_cookie",
+            "mp_api_token",
+            "mp_api_fakeid",
+            "quiet_hours_enabled",
+            "quiet_start",
+            "quiet_end",
+        ):
+            self.assertNotIn(removed, schema)
 
 
 class TestSenderAndDeliveries(unittest.TestCase):
@@ -326,13 +227,11 @@ class TestSenderAndDeliveries(unittest.TestCase):
                 store.record_articles("wtu_news", [art1, art2], pushed=False)
                 umos = ["p:GroupMessage:A", "p:GroupMessage:B"]
                 self.assertEqual(store.enqueue_deliveries("wtu_news", art1.key, umos), 2)
-                # Idempotent enqueue
                 self.assertEqual(store.enqueue_deliveries("wtu_news", art1.key, umos), 0)
                 self.assertEqual(store.enqueue_deliveries("wtu_news", art2.key, umos), 2)
                 self.assertEqual(store.count_pending_deliveries(), 4)
                 self.assertEqual(store.pending_umos(), set(umos))
 
-                # Group A succeeds on art1; Group B deferred (missing msg_id)
                 store.mark_delivery_sent("wtu_news", art1.key, "p:GroupMessage:A")
                 store.mark_delivery_deferred("wtu_news", art1.key, "p:GroupMessage:B", "no msg_id")
                 self.assertEqual(store.count_pending_deliveries("p:GroupMessage:B"), 2)
@@ -342,7 +241,6 @@ class TestSenderAndDeliveries(unittest.TestCase):
                 )
                 self.assertEqual(row["retries"], 0)
 
-                # Once B receives art1, art1 becomes pushed=1 while art2 remains pending
                 store.mark_delivery_sent("wtu_news", art1.key, "p:GroupMessage:B")
                 with store._conn:
                     p1 = store._conn.execute(
@@ -354,7 +252,6 @@ class TestSenderAndDeliveries(unittest.TestCase):
                 self.assertEqual(p1, 1)
                 self.assertEqual(p2, 0)
 
-                # Retry cap transitions to failed
                 self.assertEqual(
                     store.mark_delivery_retry("wtu_news", art2.key, "p:GroupMessage:A", "boom", max_retries=2),
                     "pending",
@@ -367,7 +264,6 @@ class TestSenderAndDeliveries(unittest.TestCase):
                 store.close()
 
     def test_can_send_to_target_qq_official(self):
-        # Malformed bare ID rejected
         ok, err = can_send_to_target(SimpleNamespace(), "5DAC99F856692C935D0173EE5DC15468")
         self.assertFalse(ok)
         self.assertIn("不合法", err)
@@ -397,7 +293,6 @@ class TestSenderAndDeliveries(unittest.TestCase):
         except ImportError:
             self.skipTest("Pillow not installed in local test env")
 
-        # Palette PNG wider than 1280px -> clean baseline RGB JPEG <= 1280px
         src = Image.new("P", (1800, 900), color=12)
         buf = io.BytesIO()
         src.save(buf, format="PNG")
@@ -409,10 +304,8 @@ class TestSenderAndDeliveries(unittest.TestCase):
             self.assertEqual(out_im.mode, "RGB")
             self.assertEqual(out_im.width, 1280)
 
-        # Corrupt payload rejected cleanly
         self.assertIsNone(normalize_cover_image(b"not an image"))
 
-        # Multi-chunk aiohttp stream must not truncate (regression test for read(n) bug)
         payload_chunks = [b"A" * 16384, b"B" * 16384, b"C" * 10000]
         expected = b"".join(payload_chunks)
 

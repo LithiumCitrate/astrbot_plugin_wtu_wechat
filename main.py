@@ -9,7 +9,7 @@ import aiohttp
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.api.star import Context, Star, StarTools
 
 from .core.filters import (
     DEFAULT_POLITICAL_KEYWORDS,
@@ -29,26 +29,15 @@ from .core.sender import (
 from .core.sources import (
     DEFAULT_WTU_NEWS_CATEGORIES,
     enrich_wtu_news_article,
-    fetch_mp_api_source,
-    fetch_rss_source,
     fetch_wtu_news_portal,
-    fetch_wtu_site_source,
-    make_source_id_for_rss,
 )
 from .core.store import PluginStore
 
 PLUGIN_NAME = "astrbot_plugin_wtu_wechat"
 
 
-@register(
-    PLUGIN_NAME,
-    "LithiumCitrate",
-    "多平台武汉纺织大学新闻文化网非政治类新闻自动转发插件",
-    "1.2.0",
-    "https://github.com/LithiumCitrate/astrbot_plugin_wtu_wechat",
-)
 class WtuWechatForwarderPlugin(Star):
-    """Forward non-political news from news.wtu.edu.cn (plus optional RSS/MP sources) to whitelisted chats."""
+    """Forward non-political news from news.wtu.edu.cn to whitelisted multi-platform chats."""
 
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -104,9 +93,9 @@ class WtuWechatForwarderPlugin(Star):
 
     def _poll_interval_minutes(self) -> int:
         try:
-            val = int(self.config.get("poll_interval_minutes", 360))
+            val = int(self.config.get("poll_interval_minutes", 60))
         except (TypeError, ValueError):
-            val = 360
+            val = 60
         return max(5, val)
 
     def _initial_delay_seconds(self) -> int:
@@ -209,72 +198,13 @@ class WtuWechatForwarderPlugin(Star):
             timeout=aiohttp.ClientTimeout(total=self._timeout_seconds()),
         )
 
-    async def _fetch_all_sources(self, session: aiohttp.ClientSession) -> list[SourceResult]:
-        results: list[SourceResult] = []
-        account = self._account_name()
-        proxy = self._proxy()
-
-        # 1. Primary source: WTU News Portal (https://news.wtu.edu.cn/)
-        if bool(self.config.get("enable_wtu_news_source", True)):
-            results.append(
-                await fetch_wtu_news_portal(
-                    session,
-                    categories=self._news_categories(),
-                    account_name=account,
-                    proxy=proxy,
-                )
-            )
-
-        # 2. Optional RSS / Atom / JSON Feed sources
-        rss_urls = self.config.get("rss_urls") or []
-        bearer = str(self.config.get("rss_bearer_token") or "").strip()
-        allow_private = bool(self.config.get("allow_private_rss_hosts", True))
-        if isinstance(rss_urls, list):
-            for raw in rss_urls:
-                url = str(raw).strip()
-                if not url:
-                    continue
-                sid = make_source_id_for_rss(url)
-                results.append(
-                    await fetch_rss_source(
-                        session,
-                        url,
-                        source_id=sid,
-                        account_name=account,
-                        bearer_token=bearer,
-                        proxy=proxy,
-                        allow_private=allow_private,
-                    )
-                )
-
-        # 3. Optional WeChat MP backend official API
-        if bool(self.config.get("mp_api_enabled", False)):
-            state = self.store.get_source_state("mp_api") or {}
-            cfg_fakeid = str(self.config.get("mp_api_fakeid") or "").strip()
-            fakeid = cfg_fakeid or str(state.get("cached_fakeid") or "")
-            results.append(
-                await fetch_mp_api_source(
-                    session,
-                    cookie=str(self.config.get("mp_api_cookie") or ""),
-                    token=str(self.config.get("mp_api_token") or ""),
-                    account_name=account,
-                    fakeid=fakeid,
-                    proxy=proxy,
-                )
-            )
-
-        # 4. Optional WTU homepage curated WeChat MP links
-        if bool(self.config.get("enable_wtu_site_source", False)):
-            results.append(
-                await fetch_wtu_site_source(
-                    session,
-                    include_news=bool(self.config.get("wtu_site_include_news", False)),
-                    account_name=account,
-                    proxy=proxy,
-                )
-            )
-
-        return results
+    async def _fetch_portal(self, session: aiohttp.ClientSession) -> SourceResult:
+        return await fetch_wtu_news_portal(
+            session,
+            categories=self._news_categories(),
+            account_name=self._account_name(),
+            proxy=self._proxy(),
+        )
 
     async def _flush_pending_deliveries(
         self,
@@ -343,7 +273,9 @@ class WtuWechatForwarderPlugin(Star):
                 if (send_cover or render_mode.lower() == "image") and art.cover_url:
                     if art.cover_url not in cover_cache:
                         raw = await download_cover_bytes(session, art.cover_url, proxy=proxy)
-                        cover_cache[art.cover_url] = normalize_cover_image(raw) if raw else None
+                        cover_cache[art.cover_url] = (
+                            await asyncio.to_thread(normalize_cover_image, raw) if raw else None
+                        )
                     prefetched_cover = cover_cache[art.cover_url]
 
                 ok, err = await send_article_to_target(
@@ -432,7 +364,7 @@ class WtuWechatForwarderPlugin(Star):
             await asyncio.sleep(60)
 
     async def run_poll_once(self, *, manual: bool = False) -> dict[str, Any]:
-        """Fetch all sources, filter political news, deduplicate, and push to whitelisted chats."""
+        """Fetch news.wtu.edu.cn, filter political news, deduplicate, and push to whitelisted chats."""
         if self._poll_lock.locked():
             return {"busy": True, "summary": "当前已有检查任务在执行，请稍后再试。"}
 
@@ -442,15 +374,11 @@ class WtuWechatForwarderPlugin(Star):
             fetch_detail = bool(self.config.get("wtu_news_fetch_detail", True))
             retention = self._dedup_retention()
             max_push = self._max_push_per_round()
-            render_mode = str(self.config.get("render_mode") or "auto")
-            send_cover = bool(self.config.get("send_cover_image", True))
-            include_link = bool(self.config.get("include_link", True))
-            tz_offset = self._tz_offset()
             proxy = self._proxy()
 
             summary: dict[str, Any] = {
                 "busy": False,
-                "sources_total": 0,
+                "sources_total": 1,
                 "sources_ok": 0,
                 "baselined": 0,
                 "new_found": 0,
@@ -465,23 +393,16 @@ class WtuWechatForwarderPlugin(Star):
             }
 
             async with self._create_http_session() as session:
-                results = await self._fetch_all_sources(session)
-                summary["sources_total"] = len(results)
-                if not results:
-                    summary["errors"].append("未启用任何数据源")
-                    return summary
-
+                res = await self._fetch_portal(session)
                 raw_new: list[tuple[str, Article]] = []
                 round_keys: set[str] = set()
 
-                for res in results:
-                    if not res.ok:
-                        self.store.mark_source_error(res.source_id, res.source_name, res.error)
-                        summary["errors"].append(f"{res.source_name}: {res.error}")
-                        logger.warning("[%s] 数据源抓取失败 [%s]: %s", PLUGIN_NAME, res.source_name, res.error)
-                        continue
-
-                    summary["sources_ok"] += 1
+                if not res.ok:
+                    self.store.mark_source_error(res.source_id, res.source_name, res.error)
+                    summary["errors"].append(f"{res.source_name}: {res.error}")
+                    logger.warning("[%s] 数据源抓取失败 [%s]: %s", PLUGIN_NAME, res.source_name, res.error)
+                else:
+                    summary["sources_ok"] = 1
                     state = self.store.get_source_state(res.source_id)
                     initialized = bool(state and state.get("initialized"))
 
@@ -496,32 +417,27 @@ class WtuWechatForwarderPlugin(Star):
                             res.source_id,
                             res.source_name,
                             initialized=True,
-                            cached_fakeid=res.resolved_fakeid,
                         )
-                        summary["baselined"] += len(res.articles)
+                        summary["baselined"] = len(res.articles)
                         logger.info(
                             "[%s] 数据源 [%s] 首次初始化，已建立 %d 条历史基线（不推送）",
                             PLUGIN_NAME,
                             res.source_name,
                             len(res.articles),
                         )
-                        continue
-
-                    self.store.mark_source_success(
-                        res.source_id,
-                        res.source_name,
-                        initialized=True,
-                        cached_fakeid=res.resolved_fakeid,
-                    )
-
-                    for art in res.articles:
-                        if self.store.is_seen(res.source_id, art.key):
-                            continue
-                        if art.key in round_keys:
-                            self.store.record_articles(res.source_id, [art], pushed=True, retention=retention)
-                            continue
-                        round_keys.add(art.key)
-                        raw_new.append((res.source_id, art))
+                    else:
+                        self.store.mark_source_success(
+                            res.source_id,
+                            res.source_name,
+                            initialized=True,
+                        )
+                        for art in res.articles:
+                            if self.store.is_seen(res.source_id, art.key):
+                                continue
+                            if art.key in round_keys:
+                                continue
+                            round_keys.add(art.key)
+                            raw_new.append((res.source_id, art))
 
                 # Enrich & filter political news
                 pending_to_push: list[tuple[str, Article]] = []
@@ -681,23 +597,20 @@ class WtuWechatForwarderPlugin(Star):
         proxy = self._proxy()
 
         async with self._create_http_session() as session:
-            results = await self._fetch_all_sources(session)
-            merged: dict[str, Article] = {}
+            res = await self._fetch_portal(session)
             errors: list[str] = []
-            for res in results:
-                if not res.ok:
-                    errors.append(f"{res.source_name}: {res.error}")
-                    continue
-                for art in res.articles:
-                    merged.setdefault(art.key, art)
+            if not res.ok:
+                errors.append(f"{res.source_name}: {res.error}")
+                candidates: list[Article] = []
+            else:
+                candidates = sorted(res.articles, key=lambda a: (a.published_at or 0, a.key), reverse=True)
 
-            candidates = sorted(merged.values(), key=lambda a: (a.published_at or 0, a.key), reverse=True)
             selected: list[Article] = []
             for art in candidates:
                 is_pol, _ = await self._check_political(art, allow_llm=False)
                 if is_pol:
                     continue
-                if fetch_detail and art.source_id == "wtu_news":
+                if fetch_detail:
                     await enrich_wtu_news_article(session, art, proxy=proxy)
                     is_pol2, _ = await self._check_political(art, allow_llm=False)
                     if is_pol2:
@@ -724,21 +637,19 @@ class WtuWechatForwarderPlugin(Star):
             yield event.plain_result("权限不足：仅管理员可查看插件运行状态。")
             return
         tz = self._tz_offset()
-        states = self.store.list_source_states()
         lines = [
             f"插件状态：{'启用' if self.config.get('enabled', True) else '已暂停'}",
-            f"默认来源：{self._account_name()}",
+            f"新闻来源：{self._account_name()}",
             f"监控栏目：{', '.join(self._news_categories())}",
             f"政治过滤：{'开启' if self.config.get('filter_political_enabled', True) else '关闭'}（LLM二次判断：{'开启' if self.config.get('use_llm_political_filter', False) else '关闭'}）",
             f"轮询间隔：每 {self._poll_interval_minutes()} 分钟（{self._poll_interval_minutes() / 60:.1f} 小时）",
             f"发送模式：{self.config.get('render_mode', 'auto')} | 白名单：{len(self._get_whitelist())} 个 | 已记录：{self.store.count_seen()} 条 | 待补发：{self.store.count_pending_deliveries()} 条",
         ]
-        if states:
-            lines.append("数据源状态：")
-            for st in states:
-                t_ok = format_timestamp(st.get("last_success_at"), tz) or "无"
-                err = f" | 错误: {st['last_error']}" if st.get("last_error") else ""
-                lines.append(f"- {st.get('source_name') or st['source_id']}（最近成功: {t_ok}{err}）")
+        st = self.store.get_source_state("wtu_news")
+        if st:
+            t_ok = format_timestamp(st.get("last_success_at"), tz) or "无"
+            err = f" | 错误: {st['last_error']}" if st.get("last_error") else ""
+            lines.append(f"最近成功：{t_ok}{err}")
         yield event.plain_result("\n".join(lines))
 
     @wtu.command("test")
